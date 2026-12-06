@@ -1,0 +1,17 @@
+{
+  "name": "claude-codex-subagent",
+  "owner": {
+    "name": "ozo"
+  },
+  "description": "Run OpenAI Codex as a background subagent from Claude Code",
+  "plugins": [
+    {
+      "name": "codex-agents",
+      "source": "./",
+      "author": {
+        "name": "ousou"
+      },
+      "description": "Run OpenAI Codex as background subagents, with live rows above the prompt"
+    }
+  ]
+}
