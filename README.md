@@ -28,7 +28,7 @@ Codex runs with approvals off (`approvalPolicy: never`): what it can do is set b
 At the prompt of a Claude Code terminal session:
 
 ```
-/plugin install codex-agents --marketplace OWNER/REPO
+/plugin install codex-agents --marketplace ousou/claude-codex-subagent
 ```
 
 Answer `y` to add the marketplace, then pick a scope (user scope makes it available in every session).
@@ -36,10 +36,10 @@ Answer `y` to add the marketplace, then pick a scope (user scope makes it availa
 From a shell:
 
 ```
-claude plugin install codex-agents --marketplace OWNER/REPO
+claude plugin install codex-agents --marketplace ousou/claude-codex-subagent
 ```
 
-In the desktop app, where `/plugin` does not run: click + next to the prompt box, then Plugins, Add marketplace with `OWNER/REPO`, then Add plugin.
+In the desktop app, where `/plugin` does not run: click + next to the prompt box, then Plugins, Add marketplace with `ousou/claude-codex-subagent`, then Add plugin.
 
 ## How it works
 
