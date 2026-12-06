@@ -67,6 +67,8 @@ claude --plugin-dir /path/to/this/repo
 
 Check it with `claude plugin validate .`.
 
+`tsconfig.json` extends `.claude-plugin/types/tsconfig.json`, which Claude Code generates along with the plugin API types when it loads the plugin for development. That folder is not in the repo, so editor type-checking works only once Claude Code has generated it.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
