@@ -91,7 +91,7 @@ CODEX_AGENT_TEST_WITHHOLD_EVENTS_AFTER=2 python3 bridge/codex_agent.py --stall-a
 
 ## Changelog
 
-- 0.4.1: Finish notices wait until the session is idle and survive reloads; `wait` and `result` take parked reports without a duplicate notice.
+- 0.4.1: Finish notices wait for the main turn, survive reloads, and retry once if delivery fails; background Claude agents do not delay them. Unknown turn state falls back to queued delivery after 90 seconds; a known running main turn has a 30-minute safety cap. `wait` and `result` consume parked notices.
 
 ## License
 

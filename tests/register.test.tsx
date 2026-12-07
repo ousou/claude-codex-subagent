@@ -14,7 +14,7 @@ type Piece = ChildPiece
 type FakeChild = { argv: readonly string[]; sent: string[]; pieces: Piece[]; wake: (() => void) | null }
 
 /** A world for the plugin: files, a session, and bridge children the test drives. */
-function world(on: On, files: Record<string, string> = {}, status = () => 'idle') {
+function world(on: On, files: Record<string, string> = {}, status: () => string | undefined = () => 'idle') {
   const children: FakeChild[] = []
   const submitted: string[] = []
   const delivered: string[] = []
@@ -28,6 +28,9 @@ function world(on: On, files: Record<string, string> = {}, status = () => 'idle'
     child.pieces.push(piece)
     child.wake?.()
   }
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('session.state', (_, e) => ({ status: e.status }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   let sessionId = SESSION
   const alivePids = new Set<string>()
@@ -48,8 +51,12 @@ function world(on: On, files: Record<string, string> = {}, status = () => 'idle'
     registered.push(e)
     return { value: { tool: `mcp__codex-agents__${e.name}` } }
   })
-  on('session.info', () => ({ value: { state: { status: status() } } } as never))
-  on('ui.toast', () => ({ value: undefined }))
+  on('session.info', () => {
+    const current = status()
+    return { value: { state: current === undefined ? undefined : { status: current } } } as never
+  })
+  const toasts: unknown[] = []
+  on('ui.toast', (_, e) => { toasts.push(e); return { value: undefined } })
   let onSubmit: () => void | Promise<void> = () => {}
   on('prompt.submit', async (_, e) => {
     if (entering) {
@@ -92,7 +99,10 @@ function world(on: On, files: Record<string, string> = {}, status = () => 'idle'
   })
   on('process.close', (_, e) => {
     const c = sleepers.findLast(s => s.argv.join('\0') === e.subject.argv.join('\0'))
-    if (c) sleepers.splice(sleepers.indexOf(c), 1)
+    if (c) {
+      push(c, { exit: { code: null, signal: 'SIGTERM' } })
+      sleepers.splice(sleepers.indexOf(c), 1)
+    }
     return { value: undefined }
   })
   on('process.send', (_, e) => {
@@ -122,7 +132,7 @@ function world(on: On, files: Record<string, string> = {}, status = () => 'idle'
   }
   const stray = (child: FakeChild, text: string) => push(child, { stream: 'stderr', text: text + '\n' })
   return {
-    files, children, sleepers, submitted, delivered, submissions,
+    toasts, files, children, sleepers, submitted, delivered, submissions,
     deliverWith: (fn: typeof deliver) => (deliver = fn),
     whenSubmitted: (fn: () => void | Promise<void>) => (onSubmit = fn),
     killSleepers: () => {
@@ -632,4 +642,128 @@ test('steer waits for its ack past a hook budget, by blocking on a held child', 
   await settle(clock)
   await settle(clock, 90_000)
   expect(out(await unanswered)).toContain('no answer from the run in 90 s')
+})
+
+for (const mode of ['absent', 'background', 'waiting', 'main', 'unknown', 'missed', 'event']) test(`wake eligibility: ${mode}`, { timeoutMs: 15000 }, async ($, on) => {
+  const clock = mock.clock(on)
+  let status: string | undefined = mode === 'absent' ? undefined : mode === 'waiting' ? 'waiting' : 'busy'
+  const w = world(on, {}, () => status)
+  await $.session.start(start)
+  await settle(clock)
+  if (mode === 'main' || mode === 'missed' || mode === 'background') {
+    await $.turn.start({ turnId: 'main', text: '' })
+    if (mode === 'background') await $.turn.complete({ turnId: 'main', answer: '', durationMs: 1, isAborted: false, reason: 'answer' })
+  }
+  const { child } = await launch($, clock, w, { prompt: 'p' }, 'TX', 'UX')
+  w.end(child, 'REPORT', 'completed', 'TX')
+  await settle(clock, 1500)
+  expect(w.submitted.length).toBe(mode === 'absent' || mode === 'background' ? 1 : 0)
+  if (mode === 'main' || mode === 'missed') {
+    await settle(clock, 91_000)
+    expect(w.submitted.length).toBe(0)
+  }
+  if (mode === 'main') {
+    await $.turn.complete({ turnId: 'agent', agentId: 'agent', answer: '', durationMs: 1, isAborted: false, reason: 'answer' })
+    await settle(clock)
+    expect(w.submitted.length).toBe(0)
+    await $.turn.complete({ turnId: 'main', answer: '', durationMs: 1, isAborted: false, reason: 'answer' })
+  } else if (mode === 'unknown') {
+    await settle(clock, 91_000)
+  } else if (mode === 'missed') {
+    await settle(clock, 30 * 60_000)
+  } else if (mode === 'waiting' || mode === 'event') {
+    status = 'idle'
+    await $.session.state({ status: 'idle' })
+  }
+  await settle(clock)
+  expect(w.submitted.length).toBe(1)
+})
+
+for (const failure of ['drop', 'reject']) test(`wake ${failure} retries once and gives up`, async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on)
+  w.deliverWith(async () => ({ drop: 'stopped' }))
+  if (failure === 'reject') w.whenSubmitted(() => { throw new Error('offline') })
+  await $.session.start(start)
+  await settle(clock)
+  const { child } = await launch($, clock, w, { prompt: 'p' }, 'TX', 'UX')
+  w.end(child, 'REPORT', 'completed', 'TX')
+  await settle(clock, 5000)
+  expect(w.submitted.length).toBe(2)
+  expect(JSON.parse(w.files[FILE]!).parked).toEqual([])
+  expect(JSON.stringify(w.toasts)).toContain('could not deliver')
+})
+
+test('result consumes a wake while submission is pending', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on)
+  let resume = () => {}
+  w.whenSubmitted(() => new Promise<void>(resolve => { resume = resolve }))
+  await $.session.start(start)
+  await settle(clock)
+  const { child } = await launch($, clock, w, { prompt: 'p' }, 'TX', 'UX')
+  w.end(child, 'REPORT', 'completed', 'TX')
+  await settle(clock, 1500)
+  expect(JSON.parse(w.files[FILE]!).parked.length).toBe(1)
+  expect(out(await $.tool.call({ tool: TOOL, result: 'TX' } as never))).toContain('REPORT')
+  resume()
+  await settle(clock, 2000)
+  expect(w.submitted.length).toBe(1)
+  expect(JSON.parse(w.files[FILE]!).parked).toEqual([])
+})
+
+test('a follow-up clears the earlier parked wake before releasing its report', { timeoutMs: 15000 }, async ($, on) => {
+  const clock = mock.clock(on)
+  let status = 'busy'
+  const w = world(on, {}, () => status)
+  await $.session.start(start)
+  await settle(clock)
+  const first = await launch($, clock, w, { prompt: 'one' }, 'TX', 'U1')
+  w.end(first.child, 'FIRST', 'completed', 'TX')
+  await settle(clock, 1500)
+  const second = await launch($, clock, w, { prompt: 'two', thread_id: 'TX' }, 'TX', 'U2')
+  expect(JSON.parse(w.files[FILE]!).parked).toEqual([])
+  const waiting = $.tool.call({ tool: TOOL, wait: 'TX' } as never)
+  await settle(clock)
+  w.end(second.child, 'SECOND', 'completed', 'TX')
+  await settle(clock, 1500)
+  expect(out(await waiting)).toContain('SECOND')
+  status = 'idle'
+  await settle(clock, 2000)
+  expect(w.submitted.length).toBe(0)
+})
+
+test('a parked wake loaded mid-turn has a bounded wait', async ($, on) => {
+  const clock = mock.clock(on)
+  const report = { text: 'SAVED', turnId: 'U1' }
+  const w = world(on, { [FILE]: JSON.stringify({
+    owners: { [PID]: 'old' },
+    parked: [['TX', { text: 'WAKE', report, pid: PID }]],
+  }) }, () => 'busy')
+  await $.session.start(start)
+  await settle(clock, 1000)
+  expect(w.submitted.length).toBe(0)
+  await settle(clock, 91_000)
+  expect(w.submitted).toEqual(['WAKE'])
+})
+
+test('an old copy cannot save after a reload takes its pending wake', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on)
+  let resume = () => {}
+  w.whenSubmitted(() => new Promise<void>(resolve => { resume = resolve }))
+  await $.session.start(start)
+  await settle(clock)
+  const { child } = await launch($, clock, w, { prompt: 'p' }, 'TX', 'UX')
+  w.end(child, 'REPORT', 'completed', 'TX')
+  await settle(clock, 1500)
+  const saved = JSON.parse(w.files[FILE]!)
+  saved.owners[PID] = 'replacement'
+  const replacement = JSON.stringify(saved)
+  w.files[FILE] = replacement
+  expect(out(await $.tool.call({ tool: TOOL, result: 'TX' } as never))).toContain('REPORT')
+  expect(w.files[FILE]).toBe(replacement)
+  resume()
+  await settle(clock, 2000)
+  expect(w.files[FILE]).toBe(replacement)
 })
