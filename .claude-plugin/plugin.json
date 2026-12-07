@@ -1,10 +1,24 @@
 {
   "name": "codex-agents",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Run OpenAI Codex as background subagents, with live rows above the prompt",
   "author": {
     "name": "ousou"
   },
   "license": "MIT",
-  "types": "./types/index.d.ts"
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "allowedModels": {
+      "type": "string",
+      "title": "Allowed models",
+      "description": "Codex model ids Claude may use, separated by commas. Empty allows every model your Codex account offers. When set, a run that names no model uses an allowed one.",
+      "default": ""
+    },
+    "stallAfter": {
+      "type": "string",
+      "title": "Stall after",
+      "description": "How long Codex may stay silent, with no command running, before the run counts as stalled: seconds or a duration like 90s, 10m, 1h. The first stall interrupts the turn and continues the thread once; the second ends the run. 0 turns stall detection off.",
+      "default": "10m"
+    }
+  }
 }
