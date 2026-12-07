@@ -632,7 +632,7 @@ export const register: Register = (on, options) => {
         result:
           input.stop !== undefined
             ? `Stop sent to thread ${threadId}. The run ends as interrupted and you get the usual one-line message. It can be continued later with thread_id and a prompt.`
-            : `Steer delivered to thread ${threadId}; Codex reads it during the current turn. If a shell command is running, Codex may see it when that command ends.`,
+            : `Steer delivered to thread ${threadId}; Codex reads it during the current turn (a shell command running then may be cut short).`,
       }
     }
 
