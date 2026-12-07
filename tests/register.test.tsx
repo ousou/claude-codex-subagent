@@ -14,7 +14,7 @@ type Piece = ChildPiece
 type FakeChild = { argv: readonly string[]; sent: string[]; pieces: Piece[]; wake: (() => void) | null }
 
 /** A world for the plugin: files, a session, and bridge children the test drives. */
-function world(on: On, files: Record<string, string> = {}) {
+function world(on: On, files: Record<string, string> = {}, status = () => 'idle') {
   const children: FakeChild[] = []
   const submitted: string[] = []
   const delivered: string[] = []
@@ -48,6 +48,7 @@ function world(on: On, files: Record<string, string> = {}) {
     registered.push(e)
     return { value: { tool: `mcp__codex-agents__${e.name}` } }
   })
+  on('session.info', () => ({ value: { state: { status: status() } } } as never))
   on('ui.toast', () => ({ value: undefined }))
   let onSubmit: () => void | Promise<void> = () => {}
   on('prompt.submit', async (_, e) => {
@@ -554,39 +555,40 @@ test('a sleeper that exits at once (an older bridge) ends a wait instead of spin
   }
 })
 
-for (const status of ['completed', 'failed']) test(`a main-session wait takes the ${status} report while the wake prompt is still pending`, async ($, on) => {
+for (const mode of ['wait', 'result', 'flush']) test(`busy finish parks its wake until ${mode}`, async ($, on) => {
   const clock = mock.clock(on)
-  const w = world(on)
-  w.deliverWith(e => $.prompt.submit(e))
-  let enter = () => {}
-  const idle = new Promise<void>(resolve => (enter = resolve))
-  let entered = false
-  w.whenSubmitted(async () => {
-    await idle
-    entered = true
-  })
+  let status = 'busy'
+  const w = world(on, {}, () => status)
   await $.session.start(start)
   await settle(clock)
   const { child } = await launch($, clock, w, { prompt: 'p', name: 'Late waiter' }, 'T15', 'U15')
-  w.end(child, 'LATE REPORT', status, 'T15')
+  w.end(child, 'LATE REPORT', 'completed', 'T15')
   await settle(clock, 1500)
-  expect(w.submitted.length).toBe(1)
-  expect(entered).toBe(false)
-  let report: string | undefined
-  const waiting = $.tool.call({ tool: TOOL, wait: 'T15' } as never).then(r => (report = out(r)))
-  await settle(clock)
-  expect(report).toContain('LATE REPORT')
-  expect(report).toContain(`status: ${status}`)
-  expect(w.sleepers.length).toBe(0)
-  expect(entered).toBe(false)
-  expect(w.submitted[0]).toContain('If wait already returned this run’s report, ignore this notice')
-  enter()
-  await settle(clock)
-  await waiting
-  expect(entered).toBe(true)
-  expect(w.submitted.length).toBe(1)
-  expect(w.delivered.length).toBe(0)
-  expect(w.submissions[0]).toEqual({ drop: 'Codex finish notice skipped: wait already returned the report' })
+  expect(w.submitted.length).toBe(0)
+  if (mode !== 'flush') {
+    expect(out(await $.tool.call({ tool: TOOL, [mode]: 'T15' } as never))).toContain('LATE REPORT')
+    expect(w.sleepers.length).toBe(0)
+  }
+  status = 'idle'
+  await settle(clock, 2000)
+  expect(w.submitted.length).toBe(mode === 'flush' ? 1 : 0)
+  await settle(clock, 2000)
+  expect(w.submitted.length).toBe(mode === 'flush' ? 1 : 0)
+})
+
+test('a saved parked wake is restored and flushed once', async ($, on) => {
+  const clock = mock.clock(on)
+  const report = { text: 'RESTORED REPORT', turnId: 'U1' }
+  const w = world(on, { [FILE]: JSON.stringify({
+    owners: { [PID]: 'old' }, reported: ['finished'],
+    parked: [['T1', { text: 'RESTORED WAKE', report, pid: PID }]],
+  }) })
+  await $.session.start(start)
+  await settle(clock, 2000)
+  expect(w.submitted).toEqual(['RESTORED WAKE'])
+  expect(JSON.parse(w.files[FILE]!).parked).toEqual([])
+  await settle(clock, 2000)
+  expect(w.submitted).toEqual(['RESTORED WAKE'])
 })
 
 for (const reject of [false, true]) test(`a pending wake ${reject ? 'rejection preserves the report' : 'enters when wait has not taken the report'}`, async ($, on) => {

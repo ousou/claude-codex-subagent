@@ -62,6 +62,7 @@ type Saved = {
   runs?: SavedRun[]
   reports?: [string, Report | string][]
   reported?: string[]
+  parked?: [string, { text: string; report: Report; pid: string }][]
 }
 
 /** A bridge child this copy of the plugin holds open. */
@@ -195,7 +196,7 @@ const S = {
   // Full reports of finished runs, by thread id, for the model to read with
   // `result`. Saved with the session's runs; `result` reads Codex's own
   // thread when it is newer. Other hooks in this plugin hear its submitted
-  // prompts; the submit hook can drop a wake whose report wait already took.
+  // prompts.
   reports: new Map<string, Report>(),
   // Runs whose finish message went out: never sent twice.
   reported: new Set<string>(),
@@ -207,10 +208,8 @@ const S = {
   waiters: new Map<string, Set<(report: string) => void>>(),
   // Threads whose run finish() is ending right now: a wait arriving then still gets the report.
   finishing: new Map<string, Report | undefined>(),
-  // Reports handed to wait while their finish is still in progress.
-  taken: new Set<string>(),
-  // Exact wake lines awaiting prompt delivery, by thread id.
-  wakes: new Map<string, string>(),
+  parked: new Map<string, { text: string; report: Report; pid: string }>(),
+  flushing: false,
   // A run's last progress note, to show again once it is reattached.
   notes: new Map<string, string>(),
   // Detached runs: when Codex last showed progress (items in the turn).
@@ -283,6 +282,7 @@ function persist($: Ctx) {
         runs: [...others, ...mine.map(r => ({ ...r, pid: S.pid }))],
         reports: [...reports],
         reported: [...S.reported],
+        parked: [...(saved.parked ?? []).filter(([id, w]) => w.pid !== S.pid && !S.parked.has(id)), ...S.parked],
       }
       await $.fs.write(path, JSON.stringify(next))
       if (moved && others.length) $.clock.after(0, () => void adoptRuns($, others, false).catch(() => {}))
@@ -343,7 +343,6 @@ async function finish(
   } finally {
     if (row.threadId) {
       S.finishing.delete(row.threadId)
-      S.taken.delete(row.threadId)
       // A wait that arrived while the wake message or the save was on its way.
       release(row.threadId, S.reports.get(row.threadId)?.text)
     }
@@ -358,16 +357,30 @@ function release(threadId: string, report: string | undefined) {
   const waiting = S.waiters.get(threadId)
   if (!waiting?.size) return false
   S.waiters.delete(threadId)
-  if (report) take(threadId)
   for (const give of waiting) give(report ?? `The Codex run on thread ${threadId} has ended; read it with result: "${threadId}".`)
   return true
 }
 
-/** Marks a report delivered while its finish may still wake Claude. */
-function take(threadId: string) {
-  if (!S.finishing.get(threadId)) return
-  S.taken.add(threadId)
-  trimSet(S.taken, MAX_REPORTED)
+// Check the aggregate state: another busy conversation also prevents a wake.
+async function flushWakes($: Ctx) {
+  if (!S.parked.size || S.flushing) return
+  S.flushing = true
+  try {
+    if (!(await owns($))) return
+    for (const [id, wake] of S.parked) {
+      if ((await $.session.info()).state?.status !== 'idle') break
+      if (S.parked.get(id) !== wake) continue
+      S.parked.delete(id)
+      await persist($)
+      try {
+        await $.prompt.submit({ text: wake.text })
+      } catch {
+        // The report remains available if submission fails.
+      }
+    }
+  } finally {
+    S.flushing = false
+  }
 }
 
 async function finishRow(
@@ -414,21 +427,15 @@ async function finishRow(
   S.reports.set(id, saved)
   if (threadId) S.finishing.set(threadId, saved)
   while (S.reports.size > MAX_REPORTS) S.reports.delete(S.reports.keys().next().value!)
-  await persist($)
   // A tool call waiting on this thread takes the report: no wake message then.
-  if (threadId && (release(threadId, report) || S.taken.has(threadId))) return
+  if (threadId && release(threadId, report)) return persist($)
   const text =
     `Codex agent "${name}" ${status === 'completed' ? `completed in ${took}` : `${status} after ${took}${error !== status ? `: ${short(error, 120)}` : ''}`}` +
     (threadId ? ` · thread ${threadId}` : '') +
-    `. Claude: If wait already returned this run’s report, ignore this notice; otherwise read the full report by calling the codex tool with result: "${id}".`
-  if (threadId) S.wakes.set(threadId, text)
-  try {
-    await $.prompt.submit({ text })
-  } catch {
-    // The report remains available when a wake cannot be submitted.
-  } finally {
-    if (threadId && S.wakes.get(threadId) === text) S.wakes.delete(threadId)
-  }
+    `. Claude: If wait or result already returned this run’s report, ignore this notice; otherwise read the full report by calling the codex tool with result: "${id}".`
+  S.parked.set(id, { text, report: saved, pid: S.pid })
+  await persist($)
+  await flushWakes($)
 }
 
 /** Reads a turn of the thread (its last one, or `turnId`) from Codex. */
@@ -840,11 +847,18 @@ export const register: Register = (on, options) => {
       S.reports.set(id, typeof value === 'string' ? { text: value, turnId: null } : value)
     }
     for (const k of saved.reported ?? []) S.reported.add(k)
+    for (const [id, wake] of saved.parked ?? []) {
+      if (wake.pid === S.pid || !(await processAlive($, wake.pid))) {
+        S.parked.set(id, { ...wake, pid: S.pid })
+        S.reports.set(id, wake.report)
+      }
+    }
     const t0 = await $.clock.now()
     await adoptRuns($, saved.runs ?? [], true)
     await persist($) // claims the session's runs for this copy
 
     const started = await next(e)
+    void flushWakes($).catch(() => {})
     const offered = (all: ModelInfo[]) => {
       if (!allowed.length) return all
       const known = all.filter(m => allowed.includes(m.id))
@@ -887,6 +901,7 @@ export const register: Register = (on, options) => {
     // Keep elapsed times ticking while something runs; drop finished rows after LINGER_MS.
     $.clock.every(1000, () => {
       void (async () => {
+        await flushWakes($)
         if ((await read($, runs)).length === 0 && S.rows.size === 0) return
         const t = await $.clock.now()
         // Filter the current list, not the one read above: a patch() may have landed since.
@@ -902,16 +917,14 @@ export const register: Register = (on, options) => {
     return started
   })
 
+  on('session.state', ($, e, next) => {
+    if (e.status === 'idle') void flushWakes($).catch(() => {})
+    return next(e)
+  })
+
   // Finished rows go at the next prompt, or after LINGER_MS.
   on('prompt.submit', async ($, e, next) => {
     await update($, runs, l => l.filter(r => r.endedAt === null))
-    if (e.origin.kind === 'plugin' && e.origin.name === $.plugin.name) {
-      for (const [id, text] of S.wakes) {
-        if (e.text === text && S.taken.delete(id)) {
-          return { drop: 'Codex finish notice skipped: wait already returned the report' }
-        }
-      }
-    }
     return next(e)
   })
 
@@ -922,6 +935,12 @@ export const register: Register = (on, options) => {
 
     /** The report for a thread with no run going on: saved, or read from Codex. */
     const reportOf = async (id: string): Promise<{ result: string } | { deny: string }> => {
+      const parked = S.parked.get(id)
+      if (parked) {
+        S.parked.delete(id)
+        await persist($)
+        return { result: parked.report.text }
+      }
       const saved = S.reports.get(id)
       if (saved && !/^[0-9a-f-]{36}$/i.test(id)) return { result: saved.text } // a row key: no thread to read
       // With a saved report, ask Codex briefly: an unreachable daemon must not hold the answer up.
@@ -948,7 +967,8 @@ export const register: Register = (on, options) => {
       // A finish may still be waiting for its wake prompt to enter the session.
       const saved = S.finishing.get(id)
       if (!row && saved) {
-        take(id)
+        S.parked.delete(id)
+        await persist($)
         return { result: saved.text }
       }
       // No run going on (and none being ended right now): the report there is.

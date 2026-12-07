@@ -91,7 +91,7 @@ CODEX_AGENT_TEST_WITHHOLD_EVENTS_AFTER=2 python3 bridge/codex_agent.py --stall-a
 
 ## Changelog
 
-- 0.4.1: `wait` returns saved reports while a finish notice is queued; late notices tell Claude to ignore reports already delivered by `wait`.
+- 0.4.1: Finish notices wait until the session is idle and survive reloads; `wait` and `result` take parked reports without a duplicate notice.
 
 ## License
 
