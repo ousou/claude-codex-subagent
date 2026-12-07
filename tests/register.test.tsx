@@ -18,6 +18,7 @@ function world(on: On, files: Record<string, string> = {}) {
   const children: FakeChild[] = []
   const submitted: string[] = []
   const runs: string[][] = []
+  const timeouts: (number | undefined)[] = []
   let results: Record<string, unknown> = {}
   const push = (child: FakeChild, piece: Piece) => {
     child.pieces.push(piece)
@@ -50,6 +51,7 @@ function world(on: On, files: Record<string, string> = {}) {
   })
   on('process.run', (_, e) => {
     runs.push([...e.argv])
+    timeouts.push(e.init?.timeoutMs)
     const verb = e.argv[2]
     const stdout = verb === 'models'
       ? JSON.stringify([{ id: 'm-a', name: 'A', isDefault: true, efforts: ['low'], defaultEffort: 'low' }, { id: 'm-b', name: 'B', isDefault: false, efforts: ['low', 'high'], defaultEffort: 'low' }])
@@ -82,7 +84,7 @@ function world(on: On, files: Record<string, string> = {}) {
   }
   const stray = (child: FakeChild, text: string) => push(child, { stream: 'stderr', text: text + '\n' })
   return {
-    files, children, submitted, runs, registered, event, end, stray, alivePids,
+    files, children, submitted, runs, timeouts, registered, event, end, stray, alivePids,
     setResults: (r: Record<string, unknown>) => (results = r),
     setSession: (id: string) => (sessionId = id),
   }
@@ -359,4 +361,109 @@ test('allowedModels filters the offered models, names the model, and holds on fo
   expect(w.registered.length).toBe(2)
   expect(spec.inputSchema.properties.model.enum).toEqual(['m-b'])
   expect(spec.description).toContain('silent for 30s')
+})
+
+const BAND = { plugin: 'codex-agents', component: 'AbovePrompt', surface: 'terminal', props: { hasSurvey: false, isWorking: false, maxRows: 4, bodyColumns: 120, scroll: { offset: 0, bodyRows: 4 }, view: {} } } as never
+
+test('a /clear that empties the rows mid-run loses nothing: the row comes back and Claude is told', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on)
+  // What /clear does to the plugin's state: reads find nothing until the plugin writes again.
+  let wiped = false
+  on('state.get', async (_, e, next) => {
+    const real = (await next(e)) as unknown as { value: { version: number } }
+    return (wiped ? { value: { value: undefined, version: real.value.version } } : real) as never
+  })
+  on('state.set', (_, e, next) => {
+    wiped = false
+    return next(e)
+  })
+  await $.session.start(start)
+  await settle(clock)
+  const { child } = await launch($, clock, w, { prompt: 'p', name: 'Survivor' }, 'T10', 'U10')
+  // /clear: a new session id, and the rows gone.
+  w.setSession('sess-3')
+  wiped = true
+  await settle(clock, 1000)
+  const ui = await $.ui.mount(BAND)
+  expect(await ui.find({ type: 'Text', text: /Survivor/ })).toBeDefined()
+  await ui.unmount()
+  w.event(child, { type: 'commentary', text: 'Still going.' })
+  await settle(clock)
+  expect(JSON.parse(w.files[`${DATA}/sessions/sess-3.json`]!).runs[0].key).toBeDefined()
+  expect(JSON.parse(w.files[FILE]!).runs.length).toBe(0)
+  w.end(child, 'SURVIVED', 'completed', 'T10')
+  await settle(clock, 1500)
+  expect(w.submitted.at(-1)).toContain('Codex agent "Survivor" completed')
+  expect(out(await $.tool.call({ tool: TOOL, result: 'T10' } as never))).toContain('SURVIVED')
+})
+
+test('wait blocks until the run ends and takes the report instead of the wake message', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on)
+  await $.session.start(start)
+  await settle(clock)
+  const { child, started } = await launch($, clock, w, { prompt: 'p', name: 'Sub run' }, 'T11', 'U11')
+  expect(started).toContain('wait')
+  w.event(child, { type: 'commentary', text: 'Reading files.' })
+  await settle(clock)
+  // A short wait times out with the run's state.
+  const short = $.tool.call({ tool: TOOL, wait: 'T11', timeout_s: 5 } as never)
+  await settle(clock, 5000)
+  const early = out(await short)
+  expect(early).toContain('still running')
+  expect(early).toContain('Reading files')
+  expect(early).toContain('wait again')
+  const waiting = $.tool.call({ tool: TOOL, wait: 'T11' } as never)
+  await settle(clock, 1000)
+  w.end(child, 'FOR THE SUBAGENT', 'completed', 'T11')
+  await settle(clock, 1500)
+  expect(out(await waiting)).toContain('FOR THE SUBAGENT')
+  expect(w.submitted.length).toBe(0)
+  // The report is saved all the same, and wait on an ended run returns it at once.
+  expect(out(await $.tool.call({ tool: TOOL, wait: 'T11' } as never))).toContain('FOR THE SUBAGENT')
+  expect(JSON.parse(w.files[FILE]!).reports.at(-1)[0]).toBe('T11')
+})
+
+test('a reattached row drops "reconnecting" at the first event, and a long command after a reattach is no stall', { options: { stallAfter: '2m' }, timeoutMs: 30_000 }, async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on)
+  await $.session.start(start)
+  await settle(clock)
+  const { child } = await launch($, clock, w, { prompt: 'p', name: 'Long' }, 'T12', 'U12')
+  w.end(child, null)
+  await settle(clock, 1500)
+  w.setResults({ T12: { threadId: 'T12', threadStatus: 'active', turnId: 'U12', latestTurnId: 'U12', status: 'inProgress', items: 3, answer: '' } })
+  await settle(clock, 60_000)
+  const again = w.children.at(-1)!
+  expect(again.argv).toContain('attach')
+  const before = await $.ui.mount(BAND)
+  expect(await before.find({ type: 'Text', text: /reconnecting/ })).toBeDefined()
+  await before.unmount()
+  w.event(again, { type: 'thread', id: 'T12' })
+  w.event(again, { type: 'turn', id: 'U12', stalls: 0 })
+  w.event(again, { type: 'running', command: 'make test', kind: 'commandExecution', since: 1 })
+  await settle(clock)
+  const after = await $.ui.mount(BAND)
+  expect(await after.find({ type: 'Text', text: /reconnecting/ })).toBeUndefined()
+  await after.unmount()
+  await settle(clock, 5 * 60_000) // one long command (longer than stallAfter), then the bridge is lost again
+  w.end(again, null)
+  await settle(clock, 1500)
+  await settle(clock, 60_000)
+  expect(w.submitted.length).toBe(0)
+  expect(w.children.at(-1)).not.toBe(again) // attached once more instead of ending as stalled
+})
+
+test('result answers from the saved report at once when Codex cannot be reached', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on)
+  await $.session.start(start)
+  await settle(clock)
+  const { child } = await launch($, clock, w, { prompt: 'p', name: 'Saved' }, T1, 'U1')
+  w.end(child, 'KEPT', 'completed', T1)
+  await settle(clock, 1500)
+  w.setResults({}) // the bridge cannot read the thread
+  expect(out(await $.tool.call({ tool: TOOL, result: T1 } as never))).toContain('KEPT')
+  expect(w.timeouts.at(-1)).toBe(10_000)
 })

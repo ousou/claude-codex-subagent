@@ -826,8 +826,12 @@ def main():
         else:
             turn = current if (current or {}).get("status") == "inProgress" else last_turn(c, tid)
         model = res.get("model") or (res.get("thread") or {}).get("model")
-        live = bool(active and turn and turn.get("status") == "inProgress"
-                    and (current or {}).get("id") == turn.get("id"))
+        # Live: the thread is active and this turn, its newest, is in progress. thread/resume's
+        # turns say so best; when they leave the turn out, thread/turns/list decides.
+        live = bool(active and turn and turn.get("status") == "inProgress")
+        if live and (current or {}).get("id") != turn.get("id"):
+            latest = last_turn(c, tid)
+            live = (latest or {}).get("id") == turn.get("id")
         if a.recovering and turn and (live or turn.get("status") == "interrupted"):
             if not live and not active:
                 c.request("thread/resume", {"threadId": tid, "excludeTurns": True})
