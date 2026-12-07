@@ -6,12 +6,13 @@ live from a terminal with:  codex resume <thread-id>
 
 Usage:
   codex_agent.py start [--cwd DIR] [--sandbox MODE] [--model M] [--effort E] PROMPT
-  codex_agent.py send THREAD_ID PROMPT        # follow-up turn in an existing thread
-  codex_agent.py attach THREAD_ID             # rejoin a thread's running turn and wait for it
-  codex_agent.py result THREAD_ID             # the last turn's status and final answer, as JSON
+  codex_agent.py send [--model M] [--effort E] THREAD_ID PROMPT   # follow-up turn
+  codex_agent.py attach [--turn T] THREAD_ID  # rejoin a running turn and wait for it
+  codex_agent.py result [--turn T] THREAD_ID  # a turn's status and final answer, as JSON
   codex_agent.py list [N]                     # recent threads
   codex_agent.py models                       # available models, as JSON
   codex_agent.py datadir                      # a per-user folder for saved state
+  codex_agent.py alive PID                    # "yes" if that process runs, else "no"
 Prompt may be '-' to read from stdin.
 Progress goes to stderr; the final agent message goes to stdout.
 
@@ -21,10 +22,12 @@ Options for start/send/attach:
                     {"cmd": "stop", "id": ...}; with prompt '-', the first line is
                     {"cmd": "prompt", "text": ...}. Each command is answered with an
                     "ack" event.
-  --stall-after S   seconds of silence from Codex, with no command running, that count
-                    as a stall (default 600; 0 turns stall detection off). The first
-                    stall interrupts the turn and continues the thread once; the second
-                    ends the run as "stalled".
+  --stall-after S   seconds of silence from Codex, with no command or tool call running,
+                    that count as a stall (default 600; 0 turns stall detection off).
+                    The first stall interrupts the turn and continues the thread once;
+                    the second ends the run as "stalled".
+
+Every request to the daemon gets REQUEST_TIMEOUT seconds to be answered.
 
 Test only: CODEX_AGENT_TEST_WITHHOLD_EVENTS_AFTER=N drops every event of a turn after
 its first N (turn/started and turn/completed still pass), so a stall can be provoked.
@@ -36,8 +39,14 @@ SANDBOX = {"read-only": "read-only", "workspace-write": "workspace-write",
            "danger-full-access": "danger-full-access"}
 RECOVERY_PROMPT = ("You appeared stalled (no output for a long time), so your last turn was "
                    "interrupted. Continue the task from where you were.")
-GRACE = 30   # seconds an interrupted turn gets to end
-POLL = 60    # seconds of quiet before the thread's stored state is checked
+GRACE = 30             # seconds an interrupted turn gets to end
+POLL = 60              # seconds of quiet before the thread's stored state is checked
+REQUEST_TIMEOUT = 60   # seconds the daemon gets to answer a request
+# Items that are model output, not work in flight: every other item that has
+# started and not completed (a command, a tool call, a web search, a subagent...)
+# means Codex is busy, which is never a stall.
+NOT_BUSY = {"userMessage", "hookPrompt", "agentMessage", "reasoning", "plan",
+            "functionCallOutput", "enteredReviewMode", "exitedReviewMode"}
 
 
 class WS:
@@ -140,7 +149,8 @@ class Client:
                 time.sleep(0.1)
         self.next_id = 1
         self.q = queue.Queue()
-        self.callbacks = {}  # request id -> function(response), for calls made mid-turn
+        # Requests made mid-turn: id -> (callback(response), method, deadline).
+        self.callbacks = {}
         threading.Thread(target=self._reader, daemon=True).start()
         self.request("initialize", {"clientInfo": {"name": "claude-code-bridge",
                                                     "title": "Claude Code", "version": "1.0"}})
@@ -167,18 +177,34 @@ class Client:
         self._send({"method": method, **({"params": params} if params is not None else {})})
 
     def call(self, method, params, callback):
-        """Send a request without waiting; `callback(response)` runs from handle()."""
+        """Send a request without waiting; `callback(response)` runs from handle() or expire()."""
         rid = self.next_id; self.next_id += 1
-        self.callbacks[rid] = callback
+        self.callbacks[rid] = (callback, method, time.monotonic() + REQUEST_TIMEOUT)
         self._send({"id": rid, "method": method, "params": params})
+
+    def expire(self):
+        """Answer calls the daemon left unanswered too long with an error."""
+        now = time.monotonic()
+        for rid, (callback, method, deadline) in list(self.callbacks.items()):
+            if now >= deadline:
+                del self.callbacks[rid]
+                callback({"id": rid, "error": {"message": f"{method}: no answer from the Codex "
+                                                          f"app-server in {REQUEST_TIMEOUT} s"}})
 
     def request(self, method, params, on_event=None):
         rid = self.next_id; self.next_id += 1
+        deadline = time.monotonic() + REQUEST_TIMEOUT
         self._send({"id": rid, "method": method, "params": params})
         held = []  # stdin commands that arrive meanwhile: handed back afterwards
         try:
             while True:
-                msg = self.q.get()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SystemExit(f"{method}: no answer from the Codex app-server in {REQUEST_TIMEOUT} s")
+                try:
+                    msg = self.q.get(timeout=remaining)
+                except queue.Empty:
+                    continue
                 if msg is None:
                     raise SystemExit("codex app-server connection closed")
                 if "_control" in msg:
@@ -202,9 +228,9 @@ class Client:
                 result = {"action": "decline"}
             self._send({"id": msg["id"], "result": result})
         elif "id" in msg:
-            callback = self.callbacks.pop(msg["id"], None)
-            if callback:
-                callback(msg)
+            entry = self.callbacks.pop(msg["id"], None)
+            if entry:
+                entry[0](msg)
         elif on_event:
             on_event(msg)
 
@@ -224,9 +250,9 @@ def log(s):
         print(s, file=sys.stderr, flush=True)
 
 
-def emit(kind, **kw):
+def emit(event, /, **kw):
     if EVENTS:
-        print(json.dumps({"type": kind, **kw}), file=sys.stderr, flush=True)
+        print(json.dumps({"type": event, **kw}), file=sys.stderr, flush=True)
 
 
 def final_answer(turn):
@@ -246,20 +272,52 @@ def last_turn(c, tid):
     return data[0] if data else None
 
 
+def find_turn(c, tid, turn_id, pages=10):
+    """One turn of the thread by id, searching back from the newest."""
+    cursor = None
+    for _ in range(pages):
+        params = {"threadId": tid, "limit": 20, "itemsView": "full"}
+        if cursor:
+            params["cursor"] = cursor
+        res = c.request("thread/turns/list", params) or {}
+        for turn in res.get("data") or []:
+            if turn.get("id") == turn_id:
+                return turn
+        cursor = res.get("nextCursor")
+        if not cursor:
+            return None
+    return None
+
+
 def turn_error(turn):
     err = (turn or {}).get("error")
     return str(err.get("message") or "") if isinstance(err, dict) else ""
 
 
+def item_label(it):
+    t = it.get("type")
+    if t == "commandExecution":
+        return it.get("command") or "a command"
+    if t == "mcpToolCall":
+        return f"{it.get('server')}.{it.get('tool')}"
+    if t in ("dynamicToolCall", "collabAgentToolCall"):
+        return str(it.get("tool") or t)
+    if t == "webSearch":
+        return f"web search {it.get('query') or ''}".strip()
+    return str(t)
+
+
 class Run:
     """One run on a thread: a turn, at most one stall recovery turn, steer and stop."""
 
-    def __init__(self, c, tid, stall_after, effort, stalls=0):
-        self.c, self.tid, self.stall_after, self.effort = c, tid, stall_after, effort
+    def __init__(self, c, tid, stall_after, effort, stalls=0, model=None):
+        self.c, self.tid, self.stall_after, self.effort, self.model = c, tid, stall_after, effort, model
         self.turn_id = None
         self.old_turns = set()   # turns given up on in a stall recovery
-        self.commands = {}       # commandExecution item id -> (command, started epoch ms)
+        self.early = {}          # turn/completed seen before turn/start answered: turn id -> turn
+        self.busy = {}           # items in flight (commands, tool calls...): id -> (kind, label, since ms)
         self.phase = "running"   # running | recovering | stalling | stopping
+        self.stop_pending = False
         self.stalls = stalls
         self.final = ""
         self.failure = ""
@@ -282,28 +340,40 @@ class Run:
             self.done, self.status, self.error = True, status, error
 
     def set_turn(self, turn_id):
+        if turn_id == self.turn_id:
+            return
         self.turn_id = turn_id
         self.last_event = time.monotonic()
         emit("turn", id=turn_id, stalls=self.stalls)
+        if turn_id in self.early:
+            self.turn_ended(self.early.pop(turn_id))
 
     def begin_turn(self, text):
         self.turn_id = None
-        self.commands.clear()
+        self.early.clear()
+        if self.busy:
+            self.busy.clear()
+            emit("idle")
         self.starting = True
         self.last_event = time.monotonic()
         params = {"threadId": self.tid, "input": [{"type": "text", "text": text}]}
         if self.effort:
             params["effort"] = self.effort
+        if self.model:
+            params["model"] = self.model
 
         def started(msg):
             self.starting = False
             if "error" in msg:
-                self.finish("stalled" if self.stalls else "failed", f"turn/start failed: {error_text(msg)}")
+                if self.phase == "stopping":
+                    self.finish("interrupted", "stopped on request")
+                else:
+                    self.finish("stalled" if self.stalls else "failed", f"turn/start failed: {error_text(msg)}")
                 return
             turn = (msg.get("result") or {}).get("turn") or {}
-            if turn.get("id") and self.turn_id is None:
-                self.set_turn(turn["id"])
-            if self.phase == "stopping":
+            if turn.get("id"):
+                self.set_turn(turn["id"])  # the reply names our turn, whatever turn/started said
+            if self.phase == "stopping" and not self.done:
                 self.interrupt()
         self.c.call("turn/start", params, started)
 
@@ -311,12 +381,23 @@ class Run:
         """Take over a turn already running (attach)."""
         self.set_turn(turn["id"])
         for it in turn.get("items") or []:
-            if it.get("type") == "commandExecution" and it.get("status") == "inProgress":
-                self.commands[it.get("id")] = (it.get("command"), int(time.time() * 1000))
+            if it.get("type") not in NOT_BUSY and it.get("status") == "inProgress":
+                self.busy[it.get("id")] = (it.get("type"), item_label(it), int(time.time() * 1000))
         self.final = final_answer(turn) if any(
             i.get("type") == "agentMessage" and i.get("phase") != "commentary"
             for i in turn.get("items") or []) else ""
-        self.show_command()
+        self.show_busy()
+
+    def resume_recovery(self, turn, live):
+        """Attach to a run that a reload caught in the middle of its first stall recovery."""
+        log("[resuming the stall recovery a reload cut short]")
+        if live:
+            self.adopt(turn)
+            self.phase, self.deadline = "recovering", time.monotonic() + GRACE
+            self.interrupt()
+        else:
+            self.turn_id = turn["id"]
+            self.recover()
 
     def interrupt(self, callback=None):
         if not self.turn_id:
@@ -338,14 +419,16 @@ class Run:
         self.stalls += 1
         action = "recover" if self.stalls == 1 else "stop"
         log(f"[no event from Codex for {int(quiet)}s: stall {self.stalls}, {action}]")
-        emit("stall", count=self.stalls, quietSeconds=int(quiet), action=action)
+        emit("stall", count=self.stalls, quietSeconds=int(quiet), action=action, turn=self.turn_id)
         self.phase = "recovering" if action == "recover" else "stalling"
         self.deadline = time.monotonic() + GRACE
         self.interrupt()
 
     def turn_ended(self, turn):
         status = (turn or {}).get("status") or "completed"
-        self.commands.clear()
+        if self.busy:
+            self.busy.clear()
+            emit("idle")
         if not self.final:
             self.final = final_answer(turn)
         ok = status == "completed"
@@ -357,7 +440,7 @@ class Run:
         elif self.phase == "stalling":
             self.finish("completed" if ok else "stalled",
                         "" if ok else f"stalled twice: no event from Codex for {int(self.stall_after)}s")
-        elif self.phase == "stopping":
+        elif self.phase == "stopping" or self.stop_pending:
             self.finish("completed" if ok else "interrupted", "" if ok else "stopped on request")
         else:
             status = status if status in ("completed", "interrupted", "failed") else "failed"
@@ -375,8 +458,8 @@ class Run:
             text = obj.get("text")
             if not isinstance(text, str) or not text.strip():
                 return self.ack(cmd, ident, "steer needs a non-empty text")
-            if self.phase != "running" or not self.turn_id:
-                return self.ack(cmd, ident, f"no turn to steer right now ({self.phase})")
+            if self.phase != "running" or self.stop_pending or not self.turn_id:
+                return self.ack(cmd, ident, f"no turn to steer right now ({'stopping' if self.stop_pending else self.phase})")
 
             def steered(msg):
                 if "error" in msg:
@@ -387,23 +470,40 @@ class Run:
             self.c.call("turn/steer", {"threadId": self.tid, "expectedTurnId": self.turn_id,
                                        "input": [{"type": "text", "text": text}]}, steered)
         elif cmd == "stop":
-            if self.phase == "stopping":
+            if self.phase == "stopping" or self.stop_pending:
                 return self.ack(cmd, ident)
-            self.phase, self.deadline = "stopping", time.monotonic() + GRACE
+            if self.phase in ("recovering", "stalling"):
+                # An interrupt is already on its way: just don't continue afterwards.
+                self.phase, self.deadline = "stopping", time.monotonic() + GRACE
+                return self.ack(cmd, ident)
             if self.turn_id:
-                self.interrupt(lambda msg: self.ack(cmd, ident, error_text(msg) if "error" in msg else None))
+                self.stop_pending = True
+
+                def stopped(msg):
+                    self.stop_pending = False
+                    if "error" in msg:
+                        return self.ack(cmd, ident, error_text(msg))
+                    if not self.done:
+                        self.phase, self.deadline = "stopping", time.monotonic() + GRACE
+                    self.ack(cmd, ident)
+                self.interrupt(stopped)
+            elif self.starting:
+                # turn/start is on its way: its reply interrupts the turn it started.
+                self.phase, self.deadline = "stopping", time.monotonic() + GRACE + REQUEST_TIMEOUT
+                self.ack(cmd, ident)
             else:
-                if not self.starting:
-                    self.finish("interrupted", "stopped on request")
+                self.finish("interrupted", "stopped on request")
                 self.ack(cmd, ident)
         else:
             self.ack(cmd, ident, f"unknown command {cmd!r}")
 
     # --- events from Codex -------------------------------------------------
-    def show_command(self):
-        if self.commands:
-            command, since = list(self.commands.values())[-1]
-            emit("running", command=command, since=since)
+    def show_busy(self):
+        if self.busy:
+            kind, label, since = list(self.busy.values())[-1]
+            emit("running", command=label, kind=kind, since=since)
+        else:
+            emit("idle")
 
     def on_event(self, msg):
         m, p = msg.get("method", ""), msg.get("params") or {}
@@ -416,19 +516,18 @@ class Run:
             if n > self.withhold:
                 return  # test switch: pretend Codex went silent
         if m == "turn/completed":
-            if turn in self.old_turns:
-                return
-            if self.turn_id is None or turn == self.turn_id:
+            if turn and turn == self.turn_id:
                 self.last_event = time.monotonic()
                 self.turn_ended(p.get("turn"))
-            return
-        if turn in self.old_turns:
+            elif self.turn_id is None and self.starting and turn and turn not in self.old_turns:
+                # Maybe ours, before turn/start answered; maybe an older turn winding down.
+                self.early[turn] = p.get("turn")
             return
         if m == "turn/started":
-            if self.turn_id is None and turn:
+            if self.turn_id is None and self.starting and turn and turn not in self.old_turns:
                 self.set_turn(turn)
             return
-        if self.turn_id and turn and turn != self.turn_id:
+        if turn != self.turn_id and (turn or not self.turn_id):
             return
         self.last_event = time.monotonic()
         if m == "item/completed":
@@ -444,20 +543,21 @@ class Run:
                     self.final = text
                     emit("message", text=text[:200])
             elif t == "commandExecution":
-                self.commands.pop(it.get("id"), None)
                 log(f"  $ {it.get('command')}  (exit {it.get('exitCode')})")
                 emit("command", command=it.get("command"), exitCode=it.get("exitCode"))
-                self.show_command()
             elif t == "fileChange":
                 for ch in it.get("changes", []) or []:
                     log(f"  ~ {ch.get('path')}")
                     emit("file", path=ch.get("path"))
             elif t == "mcpToolCall":
                 log(f"  tool {it.get('server')}.{it.get('tool')}")
-        elif m == "item/started" and (p.get("item") or {}).get("type") == "commandExecution":
-            it = p["item"]
-            self.commands[it.get("id")] = (it.get("command"), int(time.time() * 1000))
-            self.show_command()
+            if self.busy.pop(it.get("id"), None):
+                self.show_busy()
+        elif m == "item/started":
+            it = p.get("item") or {}
+            if it.get("type") not in NOT_BUSY:
+                self.busy[it.get("id")] = (it.get("type"), item_label(it), int(time.time() * 1000))
+                self.show_busy()
         elif m == "thread/tokenUsage/updated":
             total = ((p.get("tokenUsage") or {}).get("total") or {}).get("totalTokens")
             if isinstance(total, int):
@@ -471,15 +571,20 @@ class Run:
     def poll(self):
         """Read the turn's stored state, in case its completion never reached us."""
         self.polling, self.last_poll = True, time.monotonic()
+        turn_id = self.turn_id
 
         def got(msg):
             self.polling = False
             turns = ((msg.get("result") or {}).get("data") or []) if "error" not in msg else []
-            if turns and turns[0].get("id") == self.turn_id and turns[0].get("status") != "inProgress":
-                self.turn_ended(turns[0])
-        self.c.call("thread/turns/list", {"threadId": self.tid, "limit": 1, "itemsView": "full"}, got)
+            for turn in turns:
+                if turn.get("id") == turn_id == self.turn_id and turn.get("status") != "inProgress":
+                    self.turn_ended(turn)
+        self.c.call("thread/turns/list", {"threadId": self.tid, "limit": 5, "itemsView": "full"}, got)
 
     def tick(self):
+        self.c.expire()
+        if self.done:
+            return
         now = time.monotonic()
         if self.deadline and now >= self.deadline:
             self.deadline = None
@@ -491,7 +596,7 @@ class Run:
                 self.finish("interrupted", "stopped on request")
             return
         quiet = now - self.last_event
-        if (self.phase == "running" and self.turn_id and not self.commands
+        if (self.phase == "running" and self.turn_id and not self.busy and not self.stop_pending
                 and self.stall_after and quiet >= self.stall_after):
             self.stall(quiet)
         elif self.turn_id and not self.polling and min(quiet, now - self.last_poll) >= POLL:
@@ -552,14 +657,48 @@ def data_dir():
     return os.path.join(base, "codex-agents")
 
 
-def thread_result(c, tid):
-    """The thread's last turn as JSON: status, final answer, and what the thread is doing."""
+def alive(pid):
+    if os.name != "posix" or not pid.isdigit():
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def thread_result(c, tid, turn_id=None):
+    """A turn as JSON (the last one, or `turn_id`): status, final answer, and the thread's state."""
     thread = (c.request("thread/read", {"threadId": tid}) or {}).get("thread") or {}
-    turn = last_turn(c, tid)
+    latest = last_turn(c, tid)
+    turn = latest if not turn_id or (latest or {}).get("id") == turn_id else find_turn(c, tid, turn_id)
+    if turn_id and not turn:
+        return {"threadId": tid, "failure": f"turn {turn_id} not found in thread {tid}"}
     return {"threadId": tid, "name": thread.get("name"), "model": thread.get("model"),
             "threadStatus": (thread.get("status") or {}).get("type"),
+            "latestTurnId": (latest or {}).get("id"),
             "turnId": (turn or {}).get("id"), "status": (turn or {}).get("status"),
+            "items": len((turn or {}).get("items") or []),
             "error": turn_error(turn), "answer": final_answer(turn)}
+
+
+def report_ended(tid, model, turn, missing):
+    """Attach found nothing to follow: report how the turn ended."""
+    status, error = (turn or {}).get("status"), turn_error(turn)
+    if not turn:
+        status, error = "failed", missing
+    elif status == "inProgress":
+        status, error = "failed", "the turn never finished (the Codex daemon may have restarted)"
+    elif status not in ("completed", "interrupted", "failed"):
+        status, error = "failed", f"the turn ended as {status}"
+    emit("thread", id=tid, model=model)
+    if turn:
+        emit("turn", id=turn.get("id"), stalls=0)
+    emit("done", status=status, **({"error": error} if error else {}))
+    print(final_answer(turn))
+    print(f"\n[thread_id: {tid}]")
 
 
 def main():
@@ -580,30 +719,44 @@ def main():
     f = sub.add_parser("send")
     f.add_argument("thread_id")
     f.add_argument("--effort")
+    f.add_argument("--model", help="model for this turn (and the thread from now on)")
+    f.add_argument("--allowed-models", default="",
+                   help="comma-separated; with no --model, a thread on another model "
+                        "switches to the first of these")
     f.add_argument("prompt")
     t = sub.add_parser("attach")
     t.add_argument("thread_id")
+    t.add_argument("--turn", help="the run's own turn: report this one, not a later one")
     t.add_argument("--stalls", type=int, default=0, help="stalls this run already had")
+    t.add_argument("--recovering", action="store_true",
+                   help="the run was recovering from its first stall: finish that recovery")
     r = sub.add_parser("result")
     r.add_argument("thread_id")
+    r.add_argument("--turn", help="report this turn instead of the last one")
     l = sub.add_parser("list")
     l.add_argument("n", nargs="?", type=int, default=10)
     sub.add_parser("models")
     sub.add_parser("datadir")
+    al = sub.add_parser("alive")
+    al.add_argument("pid")
     a = ap.parse_args()
     EVENTS = a.events
 
     if a.cmd == "datadir":
         print(data_dir())
         return
+    if a.cmd == "alive":
+        print("yes" if alive(a.pid) else "no")
+        return
+    if a.cmd == "result":
+        try:
+            out = thread_result(Client(), a.thread_id, a.turn)
+        except SystemExit as e:
+            out = {"threadId": a.thread_id, "failure": str(e)}
+        print(json.dumps(out))
+        raise SystemExit(1 if "failure" in out else 0)
     prompt = read_prompt(a.prompt, a.control) if a.cmd in ("start", "send") else None
-    try:
-        c = Client()
-    except SystemExit as e:
-        if EVENTS:
-            emit("error", message=str(e))
-            raise SystemExit(1) from None
-        raise
+    c = Client()
     if a.cmd == "models":
         models, cursor = [], None
         while True:
@@ -627,16 +780,9 @@ def main():
             print(t.get("id"), "|", (t.get("name") or t.get("preview") or "")[:80].replace("\n", " "))
         return
 
-    if a.cmd == "result":
-        try:
-            print(json.dumps(thread_result(c, a.thread_id)))
-        except SystemExit as e:
-            print(json.dumps({"threadId": a.thread_id, "failure": str(e)}))
-            raise SystemExit(1) from None
-        return
-
     effort = getattr(a, "effort", None)
-    adopt = None
+    turn_model = None
+    adopt = recovering = None
     if a.cmd == "start":
         params = {"cwd": os.path.abspath(a.cwd), "sandbox": SANDBOX[a.sandbox],
                   "approvalPolicy": "never",
@@ -656,47 +802,58 @@ def main():
     elif a.cmd == "send":
         tid = a.thread_id
         res = c.request("thread/resume", {"threadId": tid, "excludeTurns": True}) or {}
+        allowed = [m for m in a.allowed_models.split(",") if m.strip()]
+        turn_model = a.model
+        current = res.get("model") or (res.get("thread") or {}).get("model")
+        if not turn_model and allowed and current not in allowed:
+            turn_model = allowed[0]
+            log(f"[thread model {current} is not allowed: switching to {turn_model}]")
+        if turn_model:
+            res["model"] = turn_model
     else:  # attach
         tid = a.thread_id
         res = c.request("thread/read", {"threadId": tid}) or {}
         active = ((res.get("thread") or {}).get("status") or {}).get("type") == "active"
-        adopt = None
+        current = None
         if active:
             # Rejoining a running thread subscribes this connection to its live events.
             # Its turns, unlike thread/turns/list's, include the items still in progress,
             # such as a command that is running now.
             res = c.request("thread/resume", {"threadId": tid}) or res
-            adopt = ((res.get("thread") or {}).get("turns") or [None])[-1]
-        if not adopt or adopt.get("status") != "inProgress":
-            adopt = last_turn(c, tid)
-        if not (active and adopt and adopt.get("status") == "inProgress"):
-            # Nothing running: report how the last turn ended.
-            status = (adopt or {}).get("status")
-            error = turn_error(adopt)
-            if status == "inProgress":
-                status, error = "failed", "the turn never finished (the Codex daemon may have restarted)"
-            elif status not in ("completed", "interrupted", "failed"):
-                status, error = "failed", "the thread has no turns"
-            emit("thread", id=tid, model=(res.get("thread") or {}).get("model"))
-            emit("done", status=status, **({"error": error} if error else {}))
-            print(final_answer(adopt))
-            print(f"\n[thread_id: {tid}]")
-            return
+            current = ((res.get("thread") or {}).get("turns") or [None])[-1]
+        if a.turn:
+            turn = current if (current or {}).get("id") == a.turn else find_turn(c, tid, a.turn)
+        else:
+            turn = current if (current or {}).get("status") == "inProgress" else last_turn(c, tid)
+        model = res.get("model") or (res.get("thread") or {}).get("model")
+        live = bool(active and turn and turn.get("status") == "inProgress"
+                    and (current or {}).get("id") == turn.get("id"))
+        if a.recovering and turn and (live or turn.get("status") == "interrupted"):
+            if not live and not active:
+                c.request("thread/resume", {"threadId": tid, "excludeTurns": True})
+            recovering = (turn, live)
+        elif live:
+            adopt = turn
+        else:
+            return report_ended(tid, model, turn,
+                                f"turn {a.turn} not found in the thread" if a.turn else "the thread has no turns")
 
     model = res.get("model") or (res.get("thread") or {}).get("model")
     log(f"[codex thread {tid}]  watch live: codex resume {tid}")
     emit("thread", id=tid, model=model, effort=effort or res.get("reasoningEffort"))
-    run = Run(c, tid, a.stall_after, effort, getattr(a, "stalls", 0))
-    if adopt:
+    run = Run(c, tid, a.stall_after, effort, getattr(a, "stalls", 0), turn_model)
+    if recovering:
+        run.resume_recovery(*recovering)
+    elif adopt:
         run.adopt(adopt)
     else:
         run.begin_turn(prompt)
     if a.control:
         threading.Thread(target=read_control, args=(c.q,), daemon=True).start()
     run.loop()
-    if not run.final:
+    if not run.final and run.turn_id:
         try:
-            run.final = final_answer(last_turn(c, tid))
+            run.final = final_answer(find_turn(c, tid, run.turn_id, pages=1))
         except SystemExit:
             pass
     emit("done", status=run.status, **({"error": run.error} if run.error else {}))
@@ -707,4 +864,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit as e:
+        # With --events a failure is an event too, so the plugin can show why.
+        if EVENTS and isinstance(e.code, str):
+            emit("error", message=e.code)
+            raise SystemExit(1) from None
+        raise
