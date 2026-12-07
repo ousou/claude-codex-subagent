@@ -3,7 +3,7 @@ export type CodexRun = {
   /** The short label Claude passed as `name` (or the start of the prompt). */
   name: string
   threadId: string | null
-  /** The turn running now, once Codex has started one. */
+  /** This run's turn (the latest, after a stall recovery), once Codex has started it. */
   turnId: string | null
   model: string | null
   effort: string | null
@@ -11,7 +11,8 @@ export type CodexRun = {
   cwd: string
   /**
    * `detached`: the plugin lost its connection to a run that may still be going
-   * (it checks Codex for the end); `stalled`: Codex went silent twice.
+   * (it reads Codex and tries to reattach every minute); `stalled`: Codex went
+   * silent twice, or a detached run showed no progress for too long.
    */
   status: 'starting' | 'running' | 'completed' | 'failed' | 'interrupted' | 'stalled' | 'detached'
   /** Codex's latest progress note ("I'll read the config first."), or '' for none yet. */
@@ -24,8 +25,12 @@ export type CodexRun = {
   stalls: number
   /** True between a first stall and the start of the turn that continues the thread. */
   recovering: boolean
-  /** The shell command Codex is running now, and since when (epoch ms). */
+  /**
+   * What Codex is busy with now (a shell command, a tool call...), its item type
+   * (`commandExecution`, `mcpToolCall`...), and since when (epoch ms).
+   */
   command: string | null
+  commandKind: string | null
   commandSince: number | null
   startedAt: number
   endedAt: number | null

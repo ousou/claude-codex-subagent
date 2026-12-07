@@ -1,12 +1,14 @@
-// Runs under `claude plugin test tests`: the plugin's hooks against a fake
+// Runs under `claude plugin test .`: the plugin's hooks against a fake
 // bridge (process.open/read/send answered from memory) and a fake file system.
 import { expect, mock, test } from 'claude-code/testing'
 import type { ChildPiece, On } from 'claude-code'
+import type { Engine } from 'claude-code/testing'
 
 const TOOL = 'mcp__codex-agents__codex'
 const DATA = '/data'
 const SESSION = 'sess-1'
 const FILE = `${DATA}/sessions/${SESSION}.json`
+const PID = '111'
 
 type Piece = ChildPiece
 type FakeChild = { argv: readonly string[]; sent: string[]; pieces: Piece[]; wake: (() => void) | null }
@@ -22,8 +24,10 @@ function world(on: On, files: Record<string, string> = {}) {
     child.wake?.()
   }
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.id', () => ({ value: SESSION }))
-  on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_DATA: DATA } }))
+  let sessionId = SESSION
+  const alivePids = new Set<string>()
+  on('session.id', () => ({ value: sessionId }))
+  on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_DATA: DATA, CLAUDE_PID: PID } }))
   on('fs.read', (_, e) => {
     const text = files[e.path]
     if (text === undefined) throw new Error(`fs.read ${e.path} failed: ENOENT`)
@@ -49,7 +53,8 @@ function world(on: On, files: Record<string, string> = {}) {
     const verb = e.argv[2]
     const stdout = verb === 'models'
       ? JSON.stringify([{ id: 'm-a', name: 'A', isDefault: true, efforts: ['low'], defaultEffort: 'low' }, { id: 'm-b', name: 'B', isDefault: false, efforts: ['low', 'high'], defaultEffort: 'low' }])
-      : verb === 'result' ? JSON.stringify(results[String(e.argv.at(-1))] ?? { failure: 'unknown thread' }) : ''
+      : verb === 'result' ? JSON.stringify(results[String(e.argv.at(-1))] ?? { failure: 'unknown thread' })
+      : verb === 'alive' ? (alivePids.has(String(e.argv[3])) ? 'yes' : 'no') : ''
     return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   // The engine hands the plugin tokens of its own: find a child by its argv.
@@ -68,14 +73,19 @@ function world(on: On, files: Record<string, string> = {}) {
     return { value: child.pieces.shift()! }
   })
   const event = (child: FakeChild, ev: Record<string, unknown>) => push(child, { stream: 'stderr', text: JSON.stringify(ev) + '\n' })
-  const end = (child: FakeChild, answer: string | null, status = 'completed', threadId = 'T') => {
+  const end = (child: FakeChild, answer: string | null, status = 'completed', threadId = 'T', code = 0) => {
     if (answer !== null) {
       event(child, { type: 'done', status })
       push(child, { stream: 'stdout', text: `${answer}\n\n[thread_id: ${threadId}]\n` })
     }
-    push(child, { exit: { code: 0, signal: null } })
+    push(child, { exit: { code, signal: null } })
   }
-  return { files, children, submitted, runs, registered, event, end, setResults: (r: Record<string, unknown>) => (results = r) }
+  const stray = (child: FakeChild, text: string) => push(child, { stream: 'stderr', text: text + '\n' })
+  return {
+    files, children, submitted, runs, registered, event, end, stray, alivePids,
+    setResults: (r: Record<string, unknown>) => (results = r),
+    setSession: (id: string) => (sessionId = id),
+  }
 }
 
 /** What the model reads from a tool call, answered or refused. */
@@ -92,35 +102,46 @@ const settle = async (clock: { advance: (ms: number) => Promise<unknown> }, ms =
 
 const start = { cwd: '/work', surface: 'terminal', isInteractive: true } as const
 
+/** Starts a run through the tool and has its bridge name the thread (and a turn). */
+async function launch($: Engine, clock: { advance: (ms: number) => Promise<unknown> }, w: ReturnType<typeof world>, input: Record<string, unknown>, threadId: string, turnId: string | null = 'U1') {
+  const call = $.tool.call({ tool: TOOL, ...input } as never)
+  await settle(clock)
+  const child = w.children.at(-1)!
+  w.event(child, { type: 'thread', id: threadId })
+  if (turnId) w.event(child, { type: 'turn', id: turnId, stalls: 0 })
+  const started = out(await call)
+  await settle(clock)
+  return { child, started }
+}
+
+
+const T1 = '01a00000-0000-7000-8000-000000000001'
+
 test('a run streams, finishes, wakes Claude, and its report is saved', async ($, on) => {
   const clock = mock.clock(on, { now: 1000 })
   const w = world(on)
   await $.session.start(start)
   await settle(clock)
-  const call = $.tool.call({ tool: TOOL, prompt: 'do it', name: 'Do it' } as never)
-  await settle(clock)
-  const child = w.children[0]!
+  const { child, started } = await launch($, clock, w, { prompt: 'do it', name: 'Do it' }, 'T')
   expect(child.argv).toContain('--control')
   expect(child.argv).toContain('--stall-after=600')
   expect(JSON.parse(child.sent[0]!)).toEqual({ cmd: 'prompt', text: 'do it' })
-  w.event(child, { type: 'thread', id: 'T', model: 'm-a' })
-  const started = out(await call)
   expect(started).toContain('thread_id: T')
-  w.event(child, { type: 'turn', id: 'U1', stalls: 0 })
-  w.event(child, { type: 'running', command: 'sleep 20', since: 1000 })
+  w.event(child, { type: 'running', command: 'sleep 20', kind: 'commandExecution', since: 1000 })
   await settle(clock)
   const saved = JSON.parse(w.files[FILE]!)
   expect(saved.runs[0].threadId).toBe('T')
   expect(saved.runs[0].turnId).toBe('U1')
+  expect(saved.runs[0].pid).toBe(PID)
   w.end(child, 'ALL DONE')
   await settle(clock, 1500)
   expect(w.submitted.at(-1)).toContain('Codex agent "Do it" completed')
   expect(w.submitted.at(-1)).toContain('result: "T"')
-  const report = out(await $.tool.call({ tool: TOOL, result: 'T' } as never))
-  expect(report).toContain('ALL DONE')
+  expect(out(await $.tool.call({ tool: TOOL, result: 'T' } as never))).toContain('ALL DONE')
   const after = JSON.parse(w.files[FILE]!)
   expect(after.runs.length).toBe(0)
   expect(after.reports[0][0]).toBe('T')
+  expect(after.reported.length).toBe(1)
 })
 
 test('steer and stop reach the live bridge and return its ack', async ($, on) => {
@@ -128,11 +149,7 @@ test('steer and stop reach the live bridge and return its ack', async ($, on) =>
   const w = world(on)
   await $.session.start(start)
   await settle(clock)
-  const call = $.tool.call({ tool: TOOL, prompt: 'p', name: 'Steer me' } as never)
-  await settle(clock)
-  const child = w.children[0]!
-  w.event(child, { type: 'thread', id: 'T2' })
-  await call
+  const { child } = await launch($, clock, w, { prompt: 'p', name: 'Steer me' }, 'T2')
   const steer = $.tool.call({ tool: TOOL, steer: { thread_id: 'T2', text: 'go left' } } as never)
   await settle(clock)
   const line = JSON.parse(child.sent.at(-1)!)
@@ -144,10 +161,9 @@ test('steer and stop reach the live bridge and return its ack', async ($, on) =>
   await settle(clock)
   const stop = JSON.parse(child.sent.at(-1)!)
   expect(stop.cmd).toBe('stop')
-  w.event(child, { type: 'ack', cmd: 'stop', id: stop.id, ok: false, error: 'no turn to steer right now (recovering)' })
-  expect(out(await refused)).toContain('recovering')
-  const unknown = out(await $.tool.call({ tool: TOOL, stop: 'nope' } as never))
-  expect(unknown).toContain('No running Codex run')
+  w.event(child, { type: 'ack', cmd: 'stop', id: stop.id, ok: false, error: 'turn/interrupt failed: no active turn' })
+  expect(out(await refused)).toContain('no active turn')
+  expect(out(await $.tool.call({ tool: TOOL, stop: 'nope' } as never))).toContain('No running Codex run')
   w.end(child, '', 'interrupted', 'T2')
   await settle(clock, 1500)
   expect(w.submitted.at(-1)).toContain('interrupted')
@@ -158,42 +174,46 @@ test('a stall shows as recovering, and a second ends the run as stalled', async 
   const w = world(on)
   await $.session.start(start)
   await settle(clock)
-  const call = $.tool.call({ tool: TOOL, prompt: 'p', name: 'Stall' } as never)
-  await settle(clock)
-  const child = w.children[0]!
-  w.event(child, { type: 'thread', id: 'T3' })
-  await call
+  const { child } = await launch($, clock, w, { prompt: 'p', name: 'Stall' }, 'T3')
   w.event(child, { type: 'stall', count: 1, action: 'recover' })
   await settle(clock)
   const ui = await $.ui.mount({ plugin: 'codex-agents', component: 'AbovePrompt', surface: 'terminal', props: { hasSurvey: false, isWorking: false, maxRows: 4, bodyColumns: 120, scroll: { offset: 0, bodyRows: 4 }, view: {} } } as never)
   expect(await ui.find({ type: 'Text', text: /stalled · recovering/ })).toBeDefined()
   await ui.unmount()
+  expect(JSON.parse(w.files[FILE]!).runs[0].recovering).toBe(true)
   w.event(child, { type: 'turn', id: 'U2', stalls: 1 })
+  w.event(child, { type: 'running', command: 'docs.search', kind: 'mcpToolCall', since: 0 })
+  await settle(clock)
+  const ui2 = await $.ui.mount({ plugin: 'codex-agents', component: 'AbovePrompt', surface: 'terminal', props: { hasSurvey: false, isWorking: false, maxRows: 4, bodyColumns: 120, scroll: { offset: 0, bodyRows: 4 }, view: {} } } as never)
+  expect(await ui2.find({ type: 'Text', text: /tool/ })).toBeDefined()
+  await ui2.unmount()
   w.event(child, { type: 'stall', count: 2, action: 'stop' })
   w.event(child, { type: 'done', status: 'stalled', error: 'stalled twice' })
   w.end(child, null)
   await settle(clock, 1500)
   expect(w.submitted.at(-1)).toContain('stalled after')
-  const report = out(await $.tool.call({ tool: TOOL, result: 'T3' } as never))
-  expect(report).toContain('stalls: 2')
+  expect(out(await $.tool.call({ tool: TOOL, result: 'T3' } as never))).toContain('stalls: 2')
 })
 
-test('a reload reattaches saved runs, and result falls back to Codex', async ($, on) => {
+const savedRun = (over: Record<string, unknown>) => ({
+  key: 'cx1-1', name: 'Old run', threadId: 'T4', turnId: 'U4', model: 'm-a', effort: null, cwd: '/work',
+  status: 'running', activity: 'working', tokens: 10, error: '', stalls: 1, recovering: false,
+  command: null, commandKind: null, commandSince: null, startedAt: 1000, endedAt: null, pid: PID, ...over,
+})
+
+test('a reload reattaches saved runs to their own turn, and result falls back to Codex', async ($, on) => {
   const clock = mock.clock(on, { now: 5000 })
-  const run = {
-    key: 'cx1-1', name: 'Old run', threadId: 'T4', turnId: 'U4', model: 'm-a', effort: null, cwd: '/work',
-    status: 'running', activity: 'working', tokens: 10, error: '', stalls: 1, recovering: false,
-    command: null, commandSince: null, startedAt: 1000, endedAt: null,
-  }
-  const w = world(on, { [FILE]: JSON.stringify({ owner: 'previous-copy', runs: [run], reports: [] }) })
+  const w = world(on, { [FILE]: JSON.stringify({ owners: { [PID]: 'previous-copy' }, runs: [savedRun({ recovering: true })], reports: [] }) })
   w.setResults({ OLD: { threadId: 'OLD', name: 'older', model: 'm-b', threadStatus: 'notLoaded', turnId: 'X', status: 'completed', error: '', answer: 'PONG' } })
   await $.session.start(start)
   await settle(clock)
   const child = w.children[0]!
   expect(child.argv).toContain('attach')
   expect(child.argv).toContain('--stalls=1')
+  expect(child.argv).toContain('--turn=U4')
+  expect(child.argv).toContain('--recovering')
   expect(child.argv.at(-1)).toBe('T4')
-  expect(JSON.parse(w.files[FILE]!).owner).not.toBe('previous-copy')
+  expect(JSON.parse(w.files[FILE]!).owners[PID]).not.toBe('previous-copy')
   w.event(child, { type: 'thread', id: 'T4' })
   w.end(child, 'FINISHED', 'completed', 'T4')
   await settle(clock, 1500)
@@ -203,43 +223,138 @@ test('a reload reattaches saved runs, and result falls back to Codex', async ($,
   expect(old).toContain('read from Codex')
 })
 
-test('a bridge that dies mid-turn leaves the run detached until Codex says it ended', async ($, on) => {
-  const clock = mock.clock(on)
-  const w = world(on)
+test('a reload before the turn started ends the run and tells Claude; reported runs are not reported again', async ($, on) => {
+  const clock = mock.clock(on, { now: 5000 })
+  const w = world(on, {
+    [FILE]: JSON.stringify({
+      runs: [savedRun({ key: 'cx-a', name: 'No turn', turnId: null }), savedRun({ key: 'cx-b', name: 'Done before' }), savedRun({ key: 'cx-c', name: 'Other process', pid: '222' })],
+      reported: ['cx-b'],
+    }),
+  })
+  w.alivePids.add('222')
   await $.session.start(start)
-  await settle(clock)
-  const call = $.tool.call({ tool: TOOL, prompt: 'p', name: 'Fragile' } as never)
-  await settle(clock)
-  const child = w.children[0]!
-  w.event(child, { type: 'thread', id: 'T5' })
-  await call
-  w.end(child, null)
-  await settle(clock, 1500)
-  expect(JSON.parse(w.files[FILE]!).runs[0].status).toBe('detached')
-  w.setResults({ T5: { threadId: 'T5', threadStatus: 'active', status: 'inProgress', answer: '' } })
-  await settle(clock, 60_000)
-  expect(w.submitted.length).toBe(0)
-  w.setResults({ T5: { threadId: 'T5', threadStatus: 'idle', status: 'completed', answer: 'LATE' } })
-  await settle(clock, 60_000)
-  expect(w.submitted.at(-1)).toContain('Codex agent "Fragile" completed')
-  const report = out(await $.tool.call({ tool: TOOL, result: 'T5' } as never))
-  expect(report).toContain('LATE')
+  await settle(clock, 10)
+  expect(w.children.length).toBe(0) // nothing to attach: no turn, reported, or another live process's
+  expect(w.submitted.length).toBe(1)
+  expect(w.submitted[0]).toContain('Codex agent "No turn" failed')
+  expect(w.submitted[0]).toContain('confirmed the turn started')
+  const file = JSON.parse(w.files[FILE]!)
+  expect(file.runs.map((r: { key: string }) => r.key)).toEqual(['cx-c'])
 })
 
-test('allowedModels filters the offered models and refuses others', { options: { allowedModels: 'm-b', stallAfter: '30s' } }, async ($, on) => {
+test('a follow-up whose bridge fails before its turn fails with the real error, not detached', async ($, on) => {
   const clock = mock.clock(on)
   const w = world(on)
   await $.session.start(start)
   await settle(clock)
-  const denied = out(await $.tool.call({ tool: TOOL, prompt: 'p', model: 'm-a' } as never))
-  expect(denied).toContain('not allowed')
-  const call = $.tool.call({ tool: TOOL, prompt: 'p', name: 'Pick' } as never)
+  const { child } = await launch($, clock, w, { prompt: 'more', thread_id: T1, name: 'Follow up' }, T1, null)
+  w.stray(child, 'thread/resume failed: no rollout found for thread id')
+  w.end(child, null, 'completed', T1, 1)
+  await settle(clock, 1500)
+  expect(w.submitted.at(-1)).toContain('Codex agent "Follow up" failed')
+  expect(w.submitted.at(-1)).toContain('before its turn started')
+  expect(w.submitted.at(-1)).toContain('no rollout found')
+  expect(w.runs.some(a => a[2] === 'result')).toBe(false)
+})
+
+test('a detached run reattaches to its own turn, and ends as stalled when Codex shows no progress', { options: { stallAfter: '2m' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on)
+  await $.session.start(start)
   await settle(clock)
-  const child = w.children[0]!
+  const { child } = await launch($, clock, w, { prompt: 'p', name: 'Fragile' }, 'T5', 'U5')
+  w.end(child, null) // the bridge dies mid-turn
+  await settle(clock, 1500)
+  expect(JSON.parse(w.files[FILE]!).runs[0].status).toBe('detached')
+  w.setResults({ T5: { threadId: 'T5', threadStatus: 'active', turnId: 'U5', latestTurnId: 'U5', status: 'inProgress', items: 3, answer: '' } })
+  await settle(clock, 60_000)
+  expect(w.runs.find(a => a[2] === 'result')).toContain('--turn=U5')
+  const again = w.children.at(-1)!
+  expect(again.argv).toContain('attach')
+  expect(again.argv).toContain('--turn=U5')
+  // Attaching works: steer reaches the run again.
+  w.event(again, { type: 'thread', id: 'T5' })
+  await settle(clock)
+  const steer = $.tool.call({ tool: TOOL, steer: { thread_id: 'T5', text: 'hi' } } as never)
+  await settle(clock)
+  w.event(again, { type: 'ack', cmd: 'steer', id: JSON.parse(again.sent.at(-1)!).id, ok: true })
+  expect(out(await steer)).toContain('Steer delivered')
+  // Then attaching keeps failing and the turn does not move.
+  for (let i = 0; i < 4 && w.submitted.length === 0; i++) {
+    w.end(w.children.at(-1)!, null)
+    await settle(clock, 1500)
+    await settle(clock, 60_000)
+  }
+  expect(w.submitted.at(-1)).toContain('Codex agent "Fragile" stalled')
+  expect(w.submitted.at(-1)).toContain('no progress')
+})
+
+test('a detached run reports its own turn, not a later one', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on)
+  await $.session.start(start)
+  await settle(clock)
+  const { child } = await launch($, clock, w, { prompt: 'p', name: 'Mine' }, 'T8', 'U8')
+  w.end(child, null)
+  await settle(clock, 1500)
+  w.setResults({ T8: { threadId: 'T8', threadStatus: 'idle', turnId: 'U8', latestTurnId: 'U9', status: 'interrupted', items: 2, answer: 'MINE' } })
+  await settle(clock, 60_000)
+  expect(w.submitted.at(-1)).toContain('Codex agent "Mine" interrupted')
+  expect(out(await $.tool.call({ tool: TOOL, result: 'T8' } as never))).toContain('MINE')
+})
+
+test('result prefers a live run, then a newer turn in Codex over the saved report', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on)
+  await $.session.start(start)
+  await settle(clock)
+  const first = await launch($, clock, w, { prompt: 'p', name: 'First' }, T1, 'U1')
+  w.end(first.child, 'FIRST ANSWER', 'completed', T1)
+  await settle(clock, 1500)
+  w.setResults({ [T1]: { threadId: T1, threadStatus: 'idle', turnId: 'U1', latestTurnId: 'U1', status: 'completed', answer: 'FIRST ANSWER' } })
+  expect(out(await $.tool.call({ tool: TOOL, result: T1 } as never))).toContain('wall clock')
+  const second = await launch($, clock, w, { prompt: 'more', thread_id: T1, name: 'Second' }, T1, 'U2')
+  expect(out(await $.tool.call({ tool: TOOL, result: T1 } as never))).toContain('is still running')
+  w.end(second.child, null)
+  await settle(clock, 1500)
+  // Detached now: still this run's. Then a turn made elsewhere is newer than the report.
+  expect(out(await $.tool.call({ tool: TOOL, result: T1 } as never))).toContain('still detached')
+  w.setResults({ [T1]: { threadId: T1, threadStatus: 'idle', turnId: 'U2', latestTurnId: 'U2', status: 'completed', answer: 'SECOND ANSWER' } })
+  await settle(clock, 60_000)
+  w.setResults({ [T1]: { threadId: T1, threadStatus: 'idle', turnId: 'U3', latestTurnId: 'U3', status: 'completed', answer: 'ELSEWHERE' } })
+  const read = out(await $.tool.call({ tool: TOOL, result: T1 } as never))
+  expect(read).toContain('ELSEWHERE')
+  expect(read).toContain('newer than the report')
+})
+
+test('runs move to the new session file when the session id changes', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on)
+  await $.session.start(start)
+  await settle(clock)
+  const { child } = await launch($, clock, w, { prompt: 'p', name: 'Mover' }, 'T9')
+  expect(JSON.parse(w.files[FILE]!).runs.length).toBe(1)
+  w.setSession('sess-2')
+  w.event(child, { type: 'stall', count: 1, action: 'recover' }) // anything that saves
+  await settle(clock)
+  expect(JSON.parse(w.files[FILE]!).runs.length).toBe(0)
+  expect(JSON.parse(w.files[`${DATA}/sessions/sess-2.json`]!).runs[0].threadId).toBe('T9')
+})
+
+test('allowedModels filters the offered models, names the model, and holds on follow-ups', { options: { allowedModels: 'm-b', stallAfter: '30s' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on)
+  await $.session.start(start)
+  await settle(clock)
+  expect(out(await $.tool.call({ tool: TOOL, prompt: 'p', model: 'm-a' } as never))).toContain('not allowed')
+  expect(out(await $.tool.call({ tool: TOOL, prompt: 'p', thread_id: T1, model: 'm-a' } as never))).toContain('not allowed')
+  const { child } = await launch($, clock, w, { prompt: 'p', name: 'Pick' }, 'T6')
   expect(child.argv).toContain('--model=m-b')
   expect(child.argv).toContain('--stall-after=30')
-  w.event(child, { type: 'thread', id: 'T6' })
-  await call
+  const follow = await launch($, clock, w, { prompt: 'p', thread_id: T1, name: 'Follow' }, T1)
+  expect(follow.child.argv).toContain('--allowed-models=m-b')
+  const named = await launch($, clock, w, { prompt: 'p', thread_id: 'T7', model: 'm-b', name: 'Named' }, 'T7')
+  expect(named.child.argv).toContain('--model=m-b')
   const spec = w.registered.at(-1) as { inputSchema: { properties: { model: { enum: string[] } } }; description: string }
   expect(w.registered.length).toBe(2)
   expect(spec.inputSchema.properties.model.enum).toEqual(['m-b'])

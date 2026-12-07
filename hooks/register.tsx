@@ -7,13 +7,15 @@ type Ctx = EngineInterface
 
 const TOOL = 'mcp__codex-agents__codex'
 const LINGER_MS = 60_000
-const ACK_MS = 30_000
+// Longer than the bridge's own wait for the daemon (60 s), so its answer comes first.
+const ACK_MS = 90_000
 const POLL_MS = 60_000
 const KEEP_SESSION_FILES_MS = 30 * 24 * 3600_000
 const MAX_REPORTS = 20
+const MAX_REPORTED = 200
 
 const runs = atom({ plugin: 'codex-agents', key: 'runs' } as const, [], {
-  shape: 'runs-4',
+  shape: 'runs-5',
 })
 
 type Input = {
@@ -40,11 +42,22 @@ type ModelInfo = {
 /** One JSON line the bridge writes to stderr. */
 type BridgeEvent = Record<string, unknown> & { type?: string }
 
-/** What the plugin keeps on disk per session, so a reload can pick runs up again. */
+/** A finished run's report, and the turn it reports on. */
+type Report = { text: string; turnId: string | null }
+
+/** A run as saved: its row, and the Claude Code process that runs it. */
+type SavedRun = CodexRun & { pid?: string }
+
+/**
+ * What the plugin keeps on disk per session, so a reload can pick runs up
+ * again: the runs still going, the last reports, the runs already reported,
+ * and per process the copy of the plugin that owns its runs.
+ */
 type Saved = {
-  owner?: string
-  runs?: CodexRun[]
-  reports?: [string, string][]
+  owners?: Record<string, string>
+  runs?: SavedRun[]
+  reports?: [string, Report | string][]
+  reported?: string[]
 }
 
 /** A bridge child this copy of the plugin holds open. */
@@ -54,14 +67,16 @@ type Live = {
   acks: Map<string, (ev: BridgeEvent) => void>
 }
 
-/** The thread's last turn, as `codex_agent.py result` prints it. */
+/** A turn of a thread, as `codex_agent.py result` prints it. */
 type ThreadResult = {
   threadId: string
   name?: string | null
   model?: string | null
   threadStatus?: string | null
+  latestTurnId?: string | null
   turnId?: string | null
   status?: string | null
+  items?: number
   error?: string
   answer?: string
   failure?: string
@@ -105,7 +120,7 @@ function tokens(n: number): string {
 
 function describe(models: ModelInfo[], stallAfter: number): string {
   const stall = stallAfter
-    ? `\nIf Codex goes silent for ${clock(stallAfter * 1000)} while no command is running, the plugin interrupts the turn and continues the thread once; a second stall ends the run as "stalled".`
+    ? `\nIf Codex goes silent for ${clock(stallAfter * 1000)} while no command or tool call is running, the plugin interrupts the turn and continues the thread once; a second stall ends the run as "stalled".`
     : ''
   const lines = models.map(m => `- ${m.id}${m.isDefault ? ' (default)' : ''}${m.efforts.length ? `: effort ${m.efforts.join(', ')}` : ''}`)
   const offered = models.length
@@ -158,50 +173,99 @@ function schema(models: ModelInfo[]) {
 
 /** This copy of the plugin's own state; a reload starts a fresh copy. */
 const S = {
-  // Names this copy. The session's file names the copy that owns its runs, so
-  // a copy a reload replaced leaves them to the new one.
+  // Names this copy. The session's file names, per process, the copy that owns
+  // its runs, so a copy a reload replaced leaves them to the new one.
   gen: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+  pid: '',
   allowed: [] as string[],
   stallAfter: 600,
   counter: 0,
   sessionCwd: '.',
+  sessionId: '',
   bridge: '',
   dataDir: '',
   models: [] as ModelInfo[],
   // Full reports of finished runs, by thread id, for the model to read with
   // `result`. A plugin's hooks don't hear the prompts it submits itself, so the
   // report can't ride along as context on the completion line. Saved with the
-  // session's runs; `result` reads Codex's own thread when one is missing.
-  reports: new Map<string, string>(),
+  // session's runs; `result` reads Codex's own thread when it is newer.
+  reports: new Map<string, Report>(),
+  // Runs whose finish message went out: never sent twice.
+  reported: new Set<string>(),
   live: new Map<string, Live>(), // by row key
+  // Detached runs: when Codex last showed progress (items in the turn).
+  progress: new Map<string, { items: number; at: number }>(),
   saving: Promise.resolve() as Promise<void>,
 }
 
-async function savePath($: Ctx) {
-  return S.dataDir ? `${S.dataDir}/sessions/${await $.session.id()}.json` : ''
+function sessionFile(id: string) {
+  return S.dataDir && id ? `${S.dataDir}/sessions/${id}.json` : ''
 }
 
-async function load($: Ctx): Promise<Saved> {
+async function loadFile($: Ctx, path: string): Promise<Saved> {
   try {
-    const path = await savePath($)
     return path ? (JSON.parse(await $.fs.read(path)) as Saved) : {}
   } catch {
     return {}
   }
 }
 
-/** Writes the runs still going and the reports, in call order. */
+async function load($: Ctx): Promise<Saved> {
+  return loadFile($, sessionFile(await $.session.id()))
+}
+
+function trimSet(set: Set<string>, max: number) {
+  while (set.size > max) set.delete(set.values().next().value!)
+}
+
+/**
+ * Writes this process's runs still going, the reports and the runs reported
+ * into the session's file, keeping what other processes saved there. When the
+ * session id changed (/clear, /resume), the runs move to the new id's file,
+ * and runs saved there that nobody runs are picked up.
+ */
 function persist($: Ctx) {
   S.saving = S.saving.then(async () => {
     try {
-      const path = await savePath($)
-      if (!path) return
-      const saved: Saved = {
-        owner: S.gen,
-        runs: (await read($, runs)).filter(r => r.endedAt === null),
-        reports: [...S.reports],
+      const id = await $.session.id()
+      const moved = S.sessionId && id !== S.sessionId ? S.sessionId : ''
+      S.sessionId = id
+      if (moved) {
+        const oldPath = sessionFile(moved)
+        const old = await loadFile($, oldPath)
+        if (oldPath && old.runs) {
+          const owners = { ...old.owners }
+          delete owners[S.pid]
+          await $.fs.write(oldPath, JSON.stringify({ ...old, owners, runs: old.runs.filter(r => r.pid !== S.pid) }))
+        }
       }
-      await $.fs.write(path, JSON.stringify(saved))
+      const path = sessionFile(id)
+      if (!path) return
+      const saved = await loadFile($, path)
+      const mine = (await read($, runs)).filter(r => r.endedAt === null)
+      for (const k of saved.reported ?? []) S.reported.add(k)
+      trimSet(S.reported, MAX_REPORTED)
+      const others = (saved.runs ?? []).filter(
+        r => r.pid !== S.pid && !mine.some(m => m.key === r.key) && !S.reported.has(r.key),
+      )
+      const reports = new Map<string, Report | string>(saved.reports ?? [])
+      for (const [k, v] of S.reports) {
+        reports.delete(k)
+        reports.set(k, v)
+      }
+      while (reports.size > MAX_REPORTS) reports.delete(reports.keys().next().value!)
+      const next: Saved = {
+        // Owners of processes with no runs here any more are dropped.
+        owners: {
+          ...Object.fromEntries(Object.entries(saved.owners ?? {}).filter(([p]) => others.some(r => r.pid === p))),
+          [S.pid]: S.gen,
+        },
+        runs: [...others, ...mine.map(r => ({ ...r, pid: S.pid }))],
+        reports: [...reports],
+        reported: [...S.reported],
+      }
+      await $.fs.write(path, JSON.stringify(next))
+      if (moved && others.length) $.clock.after(0, () => void adoptRuns($, others, false).catch(() => {}))
     } catch {
       // No data folder: runs then live only as long as this copy of the plugin.
     }
@@ -209,9 +273,9 @@ function persist($: Ctx) {
   return S.saving
 }
 
-/** False once a reload's new copy has taken the session's runs over. */
+/** False once a reload's new copy in this process has taken the session's runs over. */
 async function owns($: Ctx) {
-  const { owner } = await load($)
+  const owner = (await load($)).owners?.[S.pid]
   return owner === undefined || owner === S.gen
 }
 
@@ -227,13 +291,14 @@ function liveByThread(threadId: string) {
   return [...S.live.values()].find(l => l.threadId === threadId)
 }
 
-/** Ends a run: its row, its report, and the one-line message that wakes Claude. */
+/** Ends a run: its row, its report, and the one-line message that wakes Claude (once). */
 async function finish(
   $: Ctx,
   key: string,
   end: { status: CodexRun['status']; error: string; answer: string; failure?: string },
 ) {
   S.live.delete(key)
+  S.progress.delete(key)
   const row = await findRow($, key)
   if (!row || row.endedAt !== null) return
   const { status, answer, failure } = end
@@ -249,13 +314,17 @@ async function finish(
     error: error ? short(error, 70) : '',
     recovering: false,
     command: null,
+    commandKind: null,
     commandSince: null,
   }))
+  if (S.reported.has(key)) return persist($)
+  S.reported.add(key)
+  trimSet(S.reported, MAX_REPORTED)
   $.ui.toast(`Codex "${name}" ${status}`)
   const report =
     `<codex-agent-notification>\nCodex agent "${name}" ${status} ${status === 'completed' ? 'in' : 'after'} ${took}.` +
     `\nstatus: ${status}\nthread_id: ${threadId ?? '(none)'}\nduration: ${took} (wall clock, measured by the plugin)` +
-    (row.stalls ? `\nstalls: ${row.stalls} (a stall: no event from Codex for ${clock(S.stallAfter * 1000)} while no command ran)` : '') +
+    (row.stalls ? `\nstalls: ${row.stalls} (a stall: no event from Codex for ${clock(S.stallAfter * 1000)} while no command or tool call ran)` : '') +
     (error ? `\nerror: ${error}` : '') +
     // An error event on a run that still completed is worth a mention, not a failure.
     (!error && failure ? `\nCodex reported an error during the run, but it completed: ${failure}` : '') +
@@ -263,7 +332,7 @@ async function finish(
   // A run with no thread id is filed under its row key.
   const id = threadId ?? key
   S.reports.delete(id)
-  S.reports.set(id, report)
+  S.reports.set(id, { text: report, turnId: row.turnId })
   while (S.reports.size > MAX_REPORTS) S.reports.delete(S.reports.keys().next().value!)
   await persist($)
   const text =
@@ -273,40 +342,65 @@ async function finish(
   await $.prompt.submit({ text })
 }
 
-/** Reads the thread's last turn from Codex. */
-async function threadResult($: Ctx, threadId: string): Promise<ThreadResult> {
+/** Reads a turn of the thread (its last one, or `turnId`) from Codex. */
+async function threadResult($: Ctx, threadId: string, turnId?: string | null): Promise<ThreadResult> {
   try {
-    const res = await $.process.run(['python3', S.bridge, 'result', '--', threadId], { timeoutMs: 60_000 })
+    const argv = ['python3', S.bridge, 'result', ...(turnId ? [`--turn=${turnId}`] : []), '--', threadId]
+    const res = await $.process.run(argv, { timeoutMs: 120_000 })
     return JSON.parse(res.stdout) as ThreadResult
   } catch (err) {
     return { threadId, failure: String(err) }
   }
 }
 
+/** How a turn read from Codex ended, as a run's end; null while it still runs. */
+function ending(res: ThreadResult): { status: CodexRun['status']; error: string; answer: string } | null {
+  if (res.status === 'inProgress' && res.threadStatus === 'active') return null
+  if (res.status === 'inProgress') {
+    return { status: 'failed', error: 'the turn never finished (the Codex daemon may have restarted)', answer: res.answer ?? '' }
+  }
+  const status = res.status === 'completed' ? 'completed' : res.status === 'interrupted' ? 'interrupted' : 'failed'
+  return { status, error: res.error || (res.status ? '' : 'the thread has no turns'), answer: res.answer ?? '' }
+}
+
 /**
- * A run whose bridge went away mid-turn: check Codex's stored thread every
- * POLL_MS until the turn has ended, then report it.
+ * A run whose bridge went away mid-turn: every POLL_MS, read its own turn from
+ * Codex. Ended: report it. Still running: attach again, which brings back live
+ * events, steer, stop and stall recovery. When attaching keeps failing and the
+ * turn shows no progress for longer than stallAfter (an hour with stall
+ * detection off), the run ends as stalled.
  */
-function watchDetached($: Ctx, key: string, threadId: string) {
+function watchDetached($: Ctx, key: string) {
   $.clock.after(0, () => {
     void (async () => {
       let misses = 0
       for (;;) {
         await $.clock.sleep(POLL_MS)
         const row = await findRow($, key)
-        if (!row || row.endedAt !== null || row.status !== 'detached' || !(await owns($))) return
-        const res = await threadResult($, threadId)
+        if (!row || row.endedAt !== null || row.status !== 'detached' || !row.threadId || !(await owns($))) return
+        const res = await threadResult($, row.threadId, row.turnId)
         if (res.failure) {
+          if (/not found in thread/.test(res.failure)) return finish($, key, { status: 'failed', error: res.failure, answer: '' })
           if (++misses < 10) continue
           return finish($, key, { status: 'failed', error: `lost the run, and Codex did not answer: ${res.failure}`, answer: '' })
         }
         misses = 0
-        if (res.status === 'inProgress') {
-          if (res.threadStatus === 'active') continue
-          return finish($, key, { status: 'failed', error: 'the turn never finished (the Codex daemon may have restarted)', answer: res.answer ?? '' })
+        const ended = ending(res)
+        if (ended) return finish($, key, ended)
+        const t = await $.clock.now()
+        const seen = S.progress.get(key)
+        if (!seen || seen.items !== res.items) S.progress.set(key, { items: res.items ?? 0, at: t })
+        const bound = (S.stallAfter || 3600) * 1000
+        const since = S.progress.get(key)!.at
+        if (t - since > bound) {
+          return finish($, key, {
+            status: 'stalled',
+            error: `lost the connection to the run, and Codex showed no progress for ${clock(t - since)}`,
+            answer: res.answer ?? '',
+          })
         }
-        const status = res.status === 'completed' || res.status === 'interrupted' ? res.status : 'failed'
-        return finish($, key, { status, error: res.error || (res.status ? '' : 'the thread has no turns'), answer: res.answer ?? '' })
+        await patch($, key, r => ({ ...r, activity: 'reconnecting' }))
+        return drive($, key, attachArgv(row), null, () => {})
       }
     })().catch(() => {})
   })
@@ -328,6 +422,8 @@ function drive($: Ctx, key: string, argv: string[], prompt: string | null, gotTh
       let done: { status: CodexRun['status']; error: string } | null = null
       let exit: { code: number | null; signal: string | null } | null = null
       let entry: Live | null = null
+      // Signs that Codex is working, for the detached runs' progress bound.
+      const working = () => S.progress.delete(key)
       const onEvent = async (ev: BridgeEvent) => {
         switch (ev.type) {
           case 'thread':
@@ -347,7 +443,7 @@ function drive($: Ctx, key: string, argv: string[], prompt: string | null, gotTh
             await patch($, key, r => ({
               ...r,
               turnId: String(ev.id),
-              stalls: typeof ev.stalls === 'number' ? ev.stalls : r.stalls,
+              stalls: typeof ev.stalls === 'number' ? Math.max(ev.stalls, r.stalls) : r.stalls,
               recovering: false,
               status: 'running',
               activity: r.recovering ? 'continuing after a stall' : r.activity,
@@ -355,19 +451,27 @@ function drive($: Ctx, key: string, argv: string[], prompt: string | null, gotTh
             await persist($)
             break
           case 'commentary':
+            working()
             await patch($, key, r => ({ ...r, activity: note(String(ev.text)) }))
             break
           case 'running':
             await patch($, key, r => ({
               ...r,
               command: String(ev.command ?? ''),
+              commandKind: typeof ev.kind === 'string' ? ev.kind : 'commandExecution',
               commandSince: typeof ev.since === 'number' ? ev.since : Date.now(),
             }))
             break
+          case 'idle':
+            await patch($, key, r => ({ ...r, command: null, commandKind: null, commandSince: null }))
+            break
           case 'command':
-            await patch($, key, r => ({ ...r, command: null, commandSince: null }))
+          case 'message':
+          case 'file':
+            working()
             break
           case 'tokens':
+            working()
             if (typeof ev.total === 'number') await patch($, key, r => ({ ...r, tokens: ev.total as number }))
             break
           case 'stall':
@@ -425,6 +529,8 @@ function drive($: Ctx, key: string, argv: string[], prompt: string | null, gotTh
         }
       } catch (err) {
         failure ||= String(err)
+        // Don't leave a bridge waiting on its input for good.
+        if (entry && !exit) await $.process.close({ token: entry.token }).catch(() => {})
       }
       S.live.delete(key)
       gotThread(threadId)
@@ -438,14 +544,16 @@ function drive($: Ctx, key: string, argv: string[], prompt: string | null, gotTh
         // The bridge reports how the turn ended; a crash after that is no failure of the run.
         return finish($, key, { status: ended.status, error: ended.error || failure, answer, failure })
       }
-      if (threadId) {
-        // The thread may well still be running in Codex: watch it from outside.
-        await patch($, key, r => ({ ...r, status: 'detached', recovering: false, command: null, commandSince: null }))
+      const row = await findRow($, key)
+      if (threadId && row?.turnId) {
+        // This run's turn may well still be running in Codex: watch it from outside.
+        await patch($, key, r => ({ ...r, status: 'detached', recovering: false, command: null, commandKind: null, commandSince: null }))
         await persist($)
-        return watchDetached($, key, threadId)
+        return watchDetached($, key)
       }
       const exitNote = exit && exit.code !== 0 ? (exit.signal ? `killed by ${exit.signal}` : `exit code ${exit.code}`) : ''
-      return finish($, key, { status: 'failed', error: failure || stray || exitNote || 'the bridge ended without a result', answer })
+      const why = failure || stray || exitNote || 'the bridge ended without a result'
+      return finish($, key, { status: 'failed', error: threadId ? `before its turn started: ${why}` : why, answer: '' })
     })().catch(() => {})
   })
 }
@@ -460,7 +568,7 @@ async function command($: Ctx, entry: Live, cmd: Record<string, unknown>) {
     entry.acks.delete(id)
     return { ok: false, error: `could not reach the run: ${String(err)}` } as BridgeEvent
   }
-  const ev = await Promise.race([ack, $.clock.sleep(ACK_MS).then(() => ({ ok: false, error: 'no answer from the run in 30 s' }) as BridgeEvent)])
+  const ev = await Promise.race([ack, $.clock.sleep(ACK_MS).then(() => ({ ok: false, error: `no answer from the run in ${ACK_MS / 1000} s` }) as BridgeEvent)])
   entry.acks.delete(id)
   return ev
 }
@@ -468,8 +576,74 @@ async function command($: Ctx, entry: Live, cmd: Record<string, unknown>) {
 function attachArgv(row: CodexRun) {
   return [
     'python3', S.bridge, '--events', '--control', `--stall-after=${S.stallAfter}`,
-    'attach', `--stalls=${row.stalls}`, '--', row.threadId!,
+    'attach', `--stalls=${row.stalls}`, ...(row.turnId ? [`--turn=${row.turnId}`] : []),
+    ...(row.recovering ? ['--recovering'] : []), '--', row.threadId!,
   ]
+}
+
+/** Whether a Claude Code process still runs (so the runs it saved are its own). */
+async function processAlive($: Ctx, pid: string) {
+  try {
+    return (await $.process.run(['python3', S.bridge, 'alive', pid])).stdout.trim() === 'yes'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Takes over saved runs nobody runs (this process's after a reload, or those of
+ * a process that has exited): each one with a turn is attached again; one saved
+ * before its turn started is ended, and Claude is told.
+ */
+async function adoptRuns($: Ctx, saved: SavedRun[], includeRows: boolean) {
+  const t0 = await $.clock.now()
+  const rows = await read($, runs)
+  const alive = new Map<string, boolean>()
+  const pending = new Map<string, CodexRun>()
+  for (const r of saved) {
+    if (r.endedAt !== null || pending.has(r.key) || S.reported.has(r.key) || S.live.has(r.key)) continue
+    if (!includeRows && rows.some(x => x.key === r.key)) continue
+    const pid = r.pid ?? S.pid
+    if (pid !== S.pid) {
+      if (!alive.has(pid)) alive.set(pid, await processAlive($, pid))
+      if (alive.get(pid)) continue // another Claude Code process runs it
+    }
+    const { pid: _pid, ...row } = r
+    pending.set(r.key, row)
+  }
+  if (includeRows) {
+    // Rows a reload kept: this process's own.
+    for (const r of rows) if (r.endedAt === null && !pending.has(r.key) && !S.live.has(r.key)) pending.set(r.key, r)
+  }
+  if (!pending.size) return
+  await update($, runs, l => [
+    ...l.filter(r => !pending.has(r.key)),
+    ...[...pending.values()].map(r => ({
+      ...r,
+      status: r.turnId ? (r.status === 'starting' ? ('running' as const) : r.status) : r.status,
+      command: null,
+      commandKind: null,
+      commandSince: null,
+      activity: r.turnId ? 'reconnecting' : r.activity,
+      startedAt: r.startedAt ?? t0,
+    })),
+  ])
+  await persist($) // claims the runs for this copy
+  for (const r of pending.values()) {
+    if (r.threadId && r.turnId) {
+      drive($, r.key, attachArgv(r), null, () => {})
+    } else {
+      $.clock.after(0, () => {
+        void finish($, r.key, {
+          status: 'failed',
+          error: r.threadId
+            ? `the plugin was reloaded before Codex confirmed the turn started; the turn may still run: read it later with result: "${r.threadId}"`
+            : 'lost on reload before Codex started a thread',
+          answer: '',
+        }).catch(() => {})
+      })
+    }
+  }
 }
 
 export const register: Register = (on, options) => {
@@ -477,14 +651,23 @@ export const register: Register = (on, options) => {
   S.stallAfter = seconds(options.stallAfter, 600)
   const { allowed, stallAfter } = S
 
+  /** The model a run uses when none is named and only some are allowed. */
+  const preferred = () => {
+    const fallback = S.models.find(m => m.isDefault)?.id
+    return fallback && allowed.includes(fallback) ? fallback : (S.models.find(m => allowed.includes(m.id))?.id ?? allowed[0]!)
+  }
+
   on('session.start', async ($, e, next) => {
     S.sessionCwd = e.cwd ?? S.sessionCwd
     S.bridge = `${$.plugin.root}/bridge/codex_agent.py`
+    let env: Record<string, string> = {}
     try {
-      S.dataDir = (await $.process.hookEnv()).CLAUDE_PLUGIN_DATA ?? ''
+      env = await $.process.hookEnv()
     } catch {
-      S.dataDir = ''
+      env = {}
     }
+    S.dataDir = env.CLAUDE_PLUGIN_DATA ?? ''
+    S.pid = env.CLAUDE_PID || S.gen
     if (!S.dataDir) {
       try {
         S.dataDir = (await $.process.run(['python3', S.bridge, 'datadir'])).stdout.trim()
@@ -494,25 +677,15 @@ export const register: Register = (on, options) => {
     }
     // A (re)load starts with no child processes. Runs that were going on are
     // picked up again from the saved list (and from rows a reload kept).
+    S.sessionId = await $.session.id()
     const saved = await load($)
-    for (const [id, text] of saved.reports ?? []) S.reports.set(id, text)
+    for (const [id, value] of saved.reports ?? []) {
+      S.reports.set(id, typeof value === 'string' ? { text: value, turnId: null } : value)
+    }
+    for (const k of saved.reported ?? []) S.reported.add(k)
     const t0 = await $.clock.now()
-    const pending = new Map<string, CodexRun>()
-    for (const r of [...(saved.runs ?? []), ...(await read($, runs))]) {
-      if (r.endedAt === null && !pending.has(r.key)) pending.set(r.key, r)
-    }
-    await update($, runs, l => [
-      ...l.filter(r => r.endedAt !== null && !pending.has(r.key)),
-      ...[...pending.values()].map(r =>
-        r.threadId
-          ? { ...r, status: r.status === 'starting' ? ('running' as const) : r.status, recovering: false, command: null, commandSince: null, activity: 'reconnecting' }
-          : { ...r, status: 'interrupted' as const, endedAt: t0, error: 'lost on reload before Codex started a thread' },
-      ),
-    ])
+    await adoptRuns($, saved.runs ?? [], true)
     await persist($) // claims the session's runs for this copy
-    for (const r of pending.values()) {
-      if (r.threadId) drive($, r.key, attachArgv(r), null, () => {})
-    }
 
     const started = await next(e)
     const offered = (all: ModelInfo[]) => {
@@ -579,19 +752,23 @@ export const register: Register = (on, options) => {
 
     if (input.result !== undefined) {
       const id = String(input.result).trim()
-      const report = S.reports.get(id)
-      if (report) return { result: report }
+      // A run going on now comes first: a saved report is of an earlier run.
       const row = (await read($, runs)).find(r => r.threadId === id && r.endedAt === null)
       if (row) {
         return { result: `Codex run "${row.name}" on thread ${id} is still ${row.status}. You get a one-line message when it finishes; do not poll.` }
       }
+      const saved = S.reports.get(id)
+      if (saved && !/^[0-9a-f-]{36}$/i.test(id)) return { result: saved.text } // a row key: no thread to read
       const res = await threadResult($, id)
+      // The saved report stands unless Codex has a newer turn (a follow-up made elsewhere).
+      if (saved && (res.failure || !res.turnId || !saved.turnId || res.turnId === saved.turnId)) return { result: saved.text }
       if (res.failure) return { deny: `No report for "${id}": ${short(res.failure, 300)}` }
       if (!res.status) return { result: `Codex thread ${id} has no turns yet.` }
       const running = res.status === 'inProgress'
       return {
         result:
-          `<codex-agent-notification>\nCodex thread ${res.name ? `"${res.name}" ` : ''}(${id}), read from Codex.` +
+          `<codex-agent-notification>\nCodex thread ${res.name ? `"${res.name}" ` : ''}(${id}), read from Codex` +
+          (saved ? ' (its last turn is newer than the report this plugin saved)' : '') + '.' +
           `\nlast turn: ${running ? 'still running' : res.status}` +
           (res.model ? `\nmodel: ${res.model}` : '') +
           (res.error ? `\nerror: ${res.error}` : '') +
@@ -622,7 +799,7 @@ export const register: Register = (on, options) => {
         const row = (await read($, runs)).find(r => r.threadId === threadId && r.endedAt === null)
         return {
           deny: row
-            ? `Codex run "${row.name}" (${threadId}) is ${row.status}: the plugin has no connection to it right now, so it cannot ${input.stop !== undefined ? 'stop' : 'steer'} it.`
+            ? `Codex run "${row.name}" (${threadId}) is ${row.status}: the plugin has no connection to it right now (it retries every minute), so it cannot ${input.stop !== undefined ? 'stop' : 'steer'} it yet.`
             : `No running Codex run on thread "${threadId}" in this session.`,
         }
       }
@@ -641,11 +818,8 @@ export const register: Register = (on, options) => {
     let model = input.model
     if (allowed.length) {
       if (model && !allowed.includes(model)) return { deny: `model "${model}" is not allowed here; allowed: ${allowed.join(', ')}` }
-      if (!model && !input.thread_id) {
-        // The account default may be one the user left out: use an allowed one instead.
-        const fallback = S.models.find(m => m.isDefault)?.id
-        model = fallback && allowed.includes(fallback) ? undefined : (S.models.find(m => allowed.includes(m.id))?.id ?? allowed[0])
-      }
+      // Name the model outright: Codex's own default may be one the user left out.
+      if (!model && !input.thread_id) model = preferred()
     }
 
     const key = `cx${++S.counter}-${Date.now()}`
@@ -657,7 +831,7 @@ export const register: Register = (on, options) => {
       {
         key, name, threadId: input.thread_id ?? null, turnId: null, model: model ?? null, effort: input.effort ?? null, cwd,
         status: 'starting' as const, activity: '', tokens: 0, error: '', stalls: 0, recovering: false,
-        command: null, commandSince: null, startedAt: now, endedAt: null,
+        command: null, commandKind: null, commandSince: null, startedAt: now, endedAt: null,
       },
     ])
     await persist($)
@@ -669,6 +843,9 @@ export const register: Register = (on, options) => {
     if (input.thread_id) {
       argv.push('send')
       if (input.effort) argv.push(`--effort=${input.effort}`)
+      if (model) argv.push(`--model=${model}`)
+      // With no model named, the bridge keeps the thread's model only if it is allowed.
+      else if (allowed.length) argv.push(`--allowed-models=${[preferred(), ...allowed.filter(m => m !== preferred())].join(',')}`)
       argv.push('--', input.thread_id, '-')
     } else {
       argv.push('start', `--cwd=${cwd}`)
@@ -709,10 +886,11 @@ export const register: Register = (on, options) => {
             : r.recovering
               ? 'stalled · recovering'
               : r.status === 'detached'
-                ? 'detached · checking Codex every minute'
+                ? 'detached · reconnecting every minute'
                 : ''
           const what = r.error || state || (isLive && r.activity) || r.name
-          const cmd = isLive && r.command && r.commandSince ? `cmd ${clock(now - r.commandSince)} · ` : ''
+          const busy = r.commandKind === 'commandExecution' ? 'cmd' : 'tool'
+          const cmd = isLive && r.command && r.commandSince !== null ? `${busy} ${clock(now - r.commandSince)} · ` : ''
           const right = `${cmd}${clock((r.endedAt ?? now) - r.startedAt)}${r.tokens ? ` · ↓ ${tokens(r.tokens)} tokens` : ''}`
           return (
             <Box key={r.key} flexDirection="row" width="100%">
