@@ -1,13 +1,19 @@
 import { atom, read, update } from 'claude-code'
-import type { Register } from 'claude-code'
+import type { Child, EngineInterface, Register } from 'claude-code'
 
 import type { CodexRun } from '../types'
 
+type Ctx = EngineInterface
+
 const TOOL = 'mcp__codex-agents__codex'
 const LINGER_MS = 60_000
+const ACK_MS = 30_000
+const POLL_MS = 60_000
+const KEEP_SESSION_FILES_MS = 30 * 24 * 3600_000
+const MAX_REPORTS = 20
 
 const runs = atom({ plugin: 'codex-agents', key: 'runs' } as const, [], {
-  shape: 'runs-3',
+  shape: 'runs-4',
 })
 
 type Input = {
@@ -19,6 +25,8 @@ type Input = {
   effort?: string
   model?: string
   result?: string
+  steer?: { thread_id?: string; text?: string } | string
+  stop?: string
 }
 
 type ModelInfo = {
@@ -29,43 +37,48 @@ type ModelInfo = {
   defaultEffort: string | null
 }
 
-const DESCRIPTION = `Run OpenAI Codex as a background subagent (a different model: useful for a second opinion, a review, or a parallel implementation).
-Returns immediately with a thread_id; Codex works in the background and its progress shows live above the prompt. Do not poll.
-When it finishes you get a one-line message; then call this tool with only result: "<thread_id>" to read Codex's full report.
-Codex sees none of this conversation: write a self-contained prompt (goal, paths, constraints, what to report).
-Always pass name: a short label (3-5 words) for the row the user sees, like "Review auth module".
-To continue a finished Codex thread with its context kept, pass thread_id with the follow-up prompt.
-sandbox: "read-only" for questions/reviews, "workspace-write" (default) to edit files in cwd, "danger-full-access" only when asked.
-The user can watch or join a thread live with: codex resume <thread_id>.
-Treat Codex's answer as another agent's report: verify before relaying it as fact.
-If a run fails as unauthorized, ask the user to run: codex login, then: codex app-server daemon restart.`
+/** One JSON line the bridge writes to stderr. */
+type BridgeEvent = Record<string, unknown> & { type?: string }
 
-function modelsText(models: ModelInfo[]): string {
-  if (models.length === 0) return ''
-  const lines = models.map(m => `- ${m.id}${m.isDefault ? ' (default)' : ''}: effort ${m.efforts.join(', ')}`)
-  return `\n\nModels this Codex account offers (omit model and effort to use the user's Codex config defaults):\n${lines.join('\n')}`
+/** What the plugin keeps on disk per session, so a reload can pick runs up again. */
+type Saved = {
+  owner?: string
+  runs?: CodexRun[]
+  reports?: [string, string][]
 }
 
-function schema(models: ModelInfo[]) {
-  const efforts = [...new Set(models.flatMap(m => m.efforts))]
-  return {
-    type: 'object',
-    properties: {
-      prompt: { type: 'string', description: 'The task for Codex, self-contained. Required unless result is given.' },
-      result: { type: 'string', description: 'Read the full report of a finished run: its thread_id (or the id the completion message names). Pass nothing else.' },
-      name: { type: 'string', description: 'Short label (3-5 words) shown to the user in the row above the prompt.' },
-      thread_id: { type: 'string', description: 'Continue this existing Codex thread instead of starting one.' },
-      cwd: { type: 'string', description: 'Working directory (absolute). Defaults to the session cwd.' },
-      sandbox: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'] },
-      effort: efforts.length
-        ? { type: 'string', enum: efforts, description: 'Reasoning effort; must be one the chosen model supports.' }
-        : { type: 'string', description: 'Reasoning effort, e.g. low, medium, high.' },
-      model: models.length
-        ? { type: 'string', enum: models.map(m => m.id), description: 'Codex model id; omit to use the Codex config default.' }
-        : { type: 'string', description: 'Codex model id; omit to use the Codex config default.' },
-    },
-    required: [],
-  }
+/** A bridge child this copy of the plugin holds open. */
+type Live = {
+  token: Child
+  threadId: string | null
+  acks: Map<string, (ev: BridgeEvent) => void>
+}
+
+/** The thread's last turn, as `codex_agent.py result` prints it. */
+type ThreadResult = {
+  threadId: string
+  name?: string | null
+  model?: string | null
+  threadStatus?: string | null
+  turnId?: string | null
+  status?: string | null
+  error?: string
+  answer?: string
+  failure?: string
+}
+
+function list(value: unknown): string[] {
+  const items = Array.isArray(value) ? value.map(String) : String(value ?? '').split(/[\s,]+/)
+  return [...new Set(items.map(s => s.trim()).filter(Boolean))]
+}
+
+/** Seconds from "600", "90s", "10m", "1h"; 0 for "0" or "off". Bad input: the default. */
+function seconds(value: unknown, fallback: number): number {
+  const v = String(value ?? '').trim().toLowerCase()
+  if (v === 'off' || v === '0') return 0
+  const m = v.match(/^(\d+(?:\.\d+)?)\s*(s|m|h)?$/)
+  if (!m) return fallback
+  return Number(m[1]) * ({ s: 1, m: 60, h: 3600 } as Record<string, number>)[m[2] ?? 's']!
 }
 
 function short(text: string, max = 60): string {
@@ -82,6 +95,7 @@ function note(text: string): string {
 
 function clock(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000))
+  if (s >= 3600) return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}m`
   return s >= 60 ? `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s` : `${s}s`
 }
 
@@ -89,44 +103,454 @@ function tokens(n: number): string {
   return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n)
 }
 
-export const register: Register = on => {
-  let counter = 0
-  let sessionCwd = '.'
-  let bridge = ''
+function describe(models: ModelInfo[], stallAfter: number): string {
+  const stall = stallAfter
+    ? `\nIf Codex goes silent for ${clock(stallAfter * 1000)} while no command is running, the plugin interrupts the turn and continues the thread once; a second stall ends the run as "stalled".`
+    : ''
+  const lines = models.map(m => `- ${m.id}${m.isDefault ? ' (default)' : ''}${m.efforts.length ? `: effort ${m.efforts.join(', ')}` : ''}`)
+  const offered = models.length
+    ? `\n\nModels you may use (omit model and effort to use the default):\n${lines.join('\n')}`
+    : ''
+  return `Run OpenAI Codex as a background subagent (a different model: useful for a second opinion, a review, or a parallel implementation).
+Returns immediately with a thread_id; Codex works in the background and its progress shows live above the prompt. Do not poll.
+When it finishes you get a one-line message; then call this tool with only result: "<thread_id>" to read Codex's full report. result also reads the last answer of any older Codex thread.
+Codex sees none of this conversation: write a self-contained prompt (goal, paths, constraints, what to report).
+Always pass name: a short label (3-5 words) for the row the user sees, like "Review auth module".
+To continue a finished Codex thread with its context kept, pass thread_id with the follow-up prompt.
+To redirect a running run, pass only steer: {thread_id, text}; Codex reads the text mid-turn. To end one, pass only stop: "<thread_id>"; it ends as interrupted and can be continued later with thread_id + prompt.
+sandbox: "read-only" for questions/reviews, "workspace-write" (default) to edit files in cwd, "danger-full-access" only when asked.
+The user can watch or join a thread live with: codex resume <thread_id>.
+Treat Codex's answer as another agent's report: verify before relaying it as fact.
+If a run fails as unauthorized, ask the user to run: codex login, then: codex app-server daemon restart.${stall}${offered}`
+}
+
+function schema(models: ModelInfo[]) {
+  const efforts = [...new Set(models.flatMap(m => m.efforts))]
+  return {
+    type: 'object',
+    properties: {
+      prompt: { type: 'string', description: 'The task for Codex, self-contained. Required unless result, steer or stop is given.' },
+      result: { type: 'string', description: 'Read the full report of a finished run: its thread_id (or the id the completion message names). Pass nothing else.' },
+      steer: {
+        type: 'object',
+        description: 'Send a message to a running run mid-turn. Pass nothing else.',
+        properties: {
+          thread_id: { type: 'string', description: 'The running thread.' },
+          text: { type: 'string', description: 'What Codex should know or do differently.' },
+        },
+        required: ['thread_id', 'text'],
+      },
+      stop: { type: 'string', description: 'Interrupt the running run on this thread_id. Pass nothing else.' },
+      name: { type: 'string', description: 'Short label (3-5 words) shown to the user in the row above the prompt.' },
+      thread_id: { type: 'string', description: 'Continue this existing Codex thread instead of starting one.' },
+      cwd: { type: 'string', description: 'Working directory (absolute). Defaults to the session cwd.' },
+      sandbox: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'] },
+      effort: efforts.length
+        ? { type: 'string', enum: efforts, description: 'Reasoning effort; must be one the chosen model supports.' }
+        : { type: 'string', description: 'Reasoning effort, e.g. low, medium, high.' },
+      model: models.length
+        ? { type: 'string', enum: models.map(m => m.id), description: 'Codex model id; omit to use the default.' }
+        : { type: 'string', description: 'Codex model id; omit to use the Codex config default.' },
+    },
+    required: [],
+  }
+}
+
+/** This copy of the plugin's own state; a reload starts a fresh copy. */
+const S = {
+  // Names this copy. The session's file names the copy that owns its runs, so
+  // a copy a reload replaced leaves them to the new one.
+  gen: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+  allowed: [] as string[],
+  stallAfter: 600,
+  counter: 0,
+  sessionCwd: '.',
+  bridge: '',
+  dataDir: '',
+  models: [] as ModelInfo[],
   // Full reports of finished runs, by thread id, for the model to read with
   // `result`. A plugin's hooks don't hear the prompts it submits itself, so the
-  // report can't ride along as context on the completion line. Memory only: a
-  // reload loses them, and `codex resume` still has the thread.
-  const reports = new Map<string, string>()
-  const MAX_REPORTS = 20
+  // report can't ride along as context on the completion line. Saved with the
+  // session's runs; `result` reads Codex's own thread when one is missing.
+  reports: new Map<string, string>(),
+  live: new Map<string, Live>(), // by row key
+  saving: Promise.resolve() as Promise<void>,
+}
+
+async function savePath($: Ctx) {
+  return S.dataDir ? `${S.dataDir}/sessions/${await $.session.id()}.json` : ''
+}
+
+async function load($: Ctx): Promise<Saved> {
+  try {
+    const path = await savePath($)
+    return path ? (JSON.parse(await $.fs.read(path)) as Saved) : {}
+  } catch {
+    return {}
+  }
+}
+
+/** Writes the runs still going and the reports, in call order. */
+function persist($: Ctx) {
+  S.saving = S.saving.then(async () => {
+    try {
+      const path = await savePath($)
+      if (!path) return
+      const saved: Saved = {
+        owner: S.gen,
+        runs: (await read($, runs)).filter(r => r.endedAt === null),
+        reports: [...S.reports],
+      }
+      await $.fs.write(path, JSON.stringify(saved))
+    } catch {
+      // No data folder: runs then live only as long as this copy of the plugin.
+    }
+  })
+  return S.saving
+}
+
+/** False once a reload's new copy has taken the session's runs over. */
+async function owns($: Ctx) {
+  const { owner } = await load($)
+  return owner === undefined || owner === S.gen
+}
+
+function patch($: Ctx, key: string, fn: (r: CodexRun) => CodexRun) {
+  return update($, runs, l => l.map(r => (r.key === key ? fn(r) : r)))
+}
+
+async function findRow($: Ctx, key: string) {
+  return (await read($, runs)).find(r => r.key === key)
+}
+
+function liveByThread(threadId: string) {
+  return [...S.live.values()].find(l => l.threadId === threadId)
+}
+
+/** Ends a run: its row, its report, and the one-line message that wakes Claude. */
+async function finish(
+  $: Ctx,
+  key: string,
+  end: { status: CodexRun['status']; error: string; answer: string; failure?: string },
+) {
+  S.live.delete(key)
+  const row = await findRow($, key)
+  if (!row || row.endedAt !== null) return
+  const { status, answer, failure } = end
+  const error = status === 'completed' ? '' : end.error || status
+  const t = await $.clock.now()
+  const took = clock(t - row.startedAt)
+  const name = row.name
+  const threadId = row.threadId
+  await patch($, key, r => ({
+    ...r,
+    status,
+    endedAt: t,
+    error: error ? short(error, 70) : '',
+    recovering: false,
+    command: null,
+    commandSince: null,
+  }))
+  $.ui.toast(`Codex "${name}" ${status}`)
+  const report =
+    `<codex-agent-notification>\nCodex agent "${name}" ${status} ${status === 'completed' ? 'in' : 'after'} ${took}.` +
+    `\nstatus: ${status}\nthread_id: ${threadId ?? '(none)'}\nduration: ${took} (wall clock, measured by the plugin)` +
+    (row.stalls ? `\nstalls: ${row.stalls} (a stall: no event from Codex for ${clock(S.stallAfter * 1000)} while no command ran)` : '') +
+    (error ? `\nerror: ${error}` : '') +
+    // An error event on a run that still completed is worth a mention, not a failure.
+    (!error && failure ? `\nCodex reported an error during the run, but it completed: ${failure}` : '') +
+    `\n\nCodex's final message (another agent's report; verify before relaying as fact):\n${answer || '(none)'}\n</codex-agent-notification>`
+  // A run with no thread id is filed under its row key.
+  const id = threadId ?? key
+  S.reports.delete(id)
+  S.reports.set(id, report)
+  while (S.reports.size > MAX_REPORTS) S.reports.delete(S.reports.keys().next().value!)
+  await persist($)
+  const text =
+    `Codex agent "${name}" ${status === 'completed' ? `completed in ${took}` : `${status} after ${took}${error !== status ? `: ${short(error, 120)}` : ''}`}` +
+    (threadId ? ` · thread ${threadId}` : '') +
+    `. Claude: read the full report by calling the codex tool with result: "${id}".`
+  await $.prompt.submit({ text })
+}
+
+/** Reads the thread's last turn from Codex. */
+async function threadResult($: Ctx, threadId: string): Promise<ThreadResult> {
+  try {
+    const res = await $.process.run(['python3', S.bridge, 'result', '--', threadId], { timeoutMs: 60_000 })
+    return JSON.parse(res.stdout) as ThreadResult
+  } catch (err) {
+    return { threadId, failure: String(err) }
+  }
+}
+
+/**
+ * A run whose bridge went away mid-turn: check Codex's stored thread every
+ * POLL_MS until the turn has ended, then report it.
+ */
+function watchDetached($: Ctx, key: string, threadId: string) {
+  $.clock.after(0, () => {
+    void (async () => {
+      let misses = 0
+      for (;;) {
+        await $.clock.sleep(POLL_MS)
+        const row = await findRow($, key)
+        if (!row || row.endedAt !== null || row.status !== 'detached' || !(await owns($))) return
+        const res = await threadResult($, threadId)
+        if (res.failure) {
+          if (++misses < 10) continue
+          return finish($, key, { status: 'failed', error: `lost the run, and Codex did not answer: ${res.failure}`, answer: '' })
+        }
+        misses = 0
+        if (res.status === 'inProgress') {
+          if (res.threadStatus === 'active') continue
+          return finish($, key, { status: 'failed', error: 'the turn never finished (the Codex daemon may have restarted)', answer: res.answer ?? '' })
+        }
+        const status = res.status === 'completed' || res.status === 'interrupted' ? res.status : 'failed'
+        return finish($, key, { status, error: res.error || (res.status ? '' : 'the thread has no turns'), answer: res.answer ?? '' })
+      }
+    })().catch(() => {})
+  })
+}
+
+/**
+ * Runs one bridge child for a row, held open so steer and stop can reach it,
+ * and turns its events into the row. Ends the run when the bridge says so.
+ */
+function drive($: Ctx, key: string, argv: string[], prompt: string | null, gotThread: (id: string | null) => void) {
+  // Run outside the calling hook's dispatch so the child outlives it.
+  $.clock.after(0, () => {
+    void (async () => {
+      let errBuf = ''
+      let stdout = ''
+      let threadId = (await findRow($, key))?.threadId ?? null
+      let failure = ''
+      let stray = '' // non-JSON stderr: only an error when the run failed
+      let done: { status: CodexRun['status']; error: string } | null = null
+      let exit: { code: number | null; signal: string | null } | null = null
+      let entry: Live | null = null
+      const onEvent = async (ev: BridgeEvent) => {
+        switch (ev.type) {
+          case 'thread':
+            threadId = String(ev.id)
+            if (entry) entry.threadId = threadId
+            gotThread(threadId)
+            await patch($, key, r => ({
+              ...r,
+              threadId,
+              model: typeof ev.model === 'string' ? ev.model : r.model,
+              effort: typeof ev.effort === 'string' ? ev.effort : r.effort,
+              status: 'running',
+            }))
+            await persist($)
+            break
+          case 'turn':
+            await patch($, key, r => ({
+              ...r,
+              turnId: String(ev.id),
+              stalls: typeof ev.stalls === 'number' ? ev.stalls : r.stalls,
+              recovering: false,
+              status: 'running',
+              activity: r.recovering ? 'continuing after a stall' : r.activity,
+            }))
+            await persist($)
+            break
+          case 'commentary':
+            await patch($, key, r => ({ ...r, activity: note(String(ev.text)) }))
+            break
+          case 'running':
+            await patch($, key, r => ({
+              ...r,
+              command: String(ev.command ?? ''),
+              commandSince: typeof ev.since === 'number' ? ev.since : Date.now(),
+            }))
+            break
+          case 'command':
+            await patch($, key, r => ({ ...r, command: null, commandSince: null }))
+            break
+          case 'tokens':
+            if (typeof ev.total === 'number') await patch($, key, r => ({ ...r, tokens: ev.total as number }))
+            break
+          case 'stall':
+            await patch($, key, r => ({
+              ...r,
+              stalls: typeof ev.count === 'number' ? ev.count : r.stalls + 1,
+              recovering: ev.action === 'recover',
+            }))
+            await persist($)
+            break
+          case 'ack':
+            entry?.acks.get(String(ev.id))?.(ev)
+            break
+          case 'error':
+            failure = String(ev.message)
+            break
+          case 'done': {
+            const s = String(ev.status)
+            const status = (['completed', 'interrupted', 'stalled'] as const).find(x => x === s) ?? 'failed'
+            done = { status, error: typeof ev.error === 'string' ? ev.error : '' }
+            break
+          }
+        }
+      }
+      try {
+        const { token } = await $.process.open({ argv })
+        entry = { token, threadId, acks: new Map() }
+        S.live.set(key, entry)
+        if (prompt !== null) await $.process.send({ token, text: JSON.stringify({ cmd: 'prompt', text: prompt }) + '\n' })
+        for (;;) {
+          const piece = await $.process.read({ token })
+          if ('exit' in piece) {
+            exit = piece.exit
+            break
+          }
+          if (!('text' in piece)) continue
+          if (piece.stream === 'stdout') {
+            stdout += piece.text
+            continue
+          }
+          errBuf += piece.text
+          let nl: number
+          while ((nl = errBuf.indexOf('\n')) >= 0) {
+            const line = errBuf.slice(0, nl).trim()
+            errBuf = errBuf.slice(nl + 1)
+            if (!line) continue
+            let ev: BridgeEvent | null = null
+            try {
+              ev = JSON.parse(line)
+            } catch {
+              stray = (stray ? `${stray}\n${line}` : line).slice(-500)
+            }
+            if (ev) await onEvent(ev)
+          }
+        }
+      } catch (err) {
+        failure ||= String(err)
+      }
+      S.live.delete(key)
+      gotThread(threadId)
+      for (const ack of entry?.acks.values() ?? []) ack({ ok: false, error: 'the run ended' })
+      // A reload ends the child too: leave the run to the new copy of the plugin.
+      await $.clock.sleep(1500)
+      if (!(await owns($))) return
+      const answer = stdout.replace(/\n*\[thread_id: [^\]]*\]\s*$/, '').trim()
+      const ended = done as { status: CodexRun['status']; error: string } | null
+      if (ended) {
+        // The bridge reports how the turn ended; a crash after that is no failure of the run.
+        return finish($, key, { status: ended.status, error: ended.error || failure, answer, failure })
+      }
+      if (threadId) {
+        // The thread may well still be running in Codex: watch it from outside.
+        await patch($, key, r => ({ ...r, status: 'detached', recovering: false, command: null, commandSince: null }))
+        await persist($)
+        return watchDetached($, key, threadId)
+      }
+      const exitNote = exit && exit.code !== 0 ? (exit.signal ? `killed by ${exit.signal}` : `exit code ${exit.code}`) : ''
+      return finish($, key, { status: 'failed', error: failure || stray || exitNote || 'the bridge ended without a result', answer })
+    })().catch(() => {})
+  })
+}
+
+/** Writes one command to a live run's bridge and waits for its ack. */
+async function command($: Ctx, entry: Live, cmd: Record<string, unknown>) {
+  const id = `c${++S.counter}`
+  const ack = new Promise<BridgeEvent>(resolve => entry.acks.set(id, resolve))
+  try {
+    await $.process.send({ token: entry.token, text: JSON.stringify({ ...cmd, id }) + '\n' })
+  } catch (err) {
+    entry.acks.delete(id)
+    return { ok: false, error: `could not reach the run: ${String(err)}` } as BridgeEvent
+  }
+  const ev = await Promise.race([ack, $.clock.sleep(ACK_MS).then(() => ({ ok: false, error: 'no answer from the run in 30 s' }) as BridgeEvent)])
+  entry.acks.delete(id)
+  return ev
+}
+
+function attachArgv(row: CodexRun) {
+  return [
+    'python3', S.bridge, '--events', '--control', `--stall-after=${S.stallAfter}`,
+    'attach', `--stalls=${row.stalls}`, '--', row.threadId!,
+  ]
+}
+
+export const register: Register = (on, options) => {
+  S.allowed = list(options.allowedModels)
+  S.stallAfter = seconds(options.stallAfter, 600)
+  const { allowed, stallAfter } = S
 
   on('session.start', async ($, e, next) => {
-    sessionCwd = e.cwd ?? sessionCwd
-    bridge = `${$.plugin.root}/bridge/codex_agent.py`
-    // A (re)load starts with no child processes: rows still running lost theirs.
+    S.sessionCwd = e.cwd ?? S.sessionCwd
+    S.bridge = `${$.plugin.root}/bridge/codex_agent.py`
+    try {
+      S.dataDir = (await $.process.hookEnv()).CLAUDE_PLUGIN_DATA ?? ''
+    } catch {
+      S.dataDir = ''
+    }
+    if (!S.dataDir) {
+      try {
+        S.dataDir = (await $.process.run(['python3', S.bridge, 'datadir'])).stdout.trim()
+      } catch {
+        S.dataDir = ''
+      }
+    }
+    // A (re)load starts with no child processes. Runs that were going on are
+    // picked up again from the saved list (and from rows a reload kept).
+    const saved = await load($)
+    for (const [id, text] of saved.reports ?? []) S.reports.set(id, text)
     const t0 = await $.clock.now()
-    await update($, runs, l =>
-      l.map(r => (r.endedAt === null ? { ...r, status: 'interrupted' as const, endedAt: t0, error: 'lost on reload (thread may continue: codex resume)' } : r)),
-    )
+    const pending = new Map<string, CodexRun>()
+    for (const r of [...(saved.runs ?? []), ...(await read($, runs))]) {
+      if (r.endedAt === null && !pending.has(r.key)) pending.set(r.key, r)
+    }
+    await update($, runs, l => [
+      ...l.filter(r => r.endedAt !== null && !pending.has(r.key)),
+      ...[...pending.values()].map(r =>
+        r.threadId
+          ? { ...r, status: r.status === 'starting' ? ('running' as const) : r.status, recovering: false, command: null, commandSince: null, activity: 'reconnecting' }
+          : { ...r, status: 'interrupted' as const, endedAt: t0, error: 'lost on reload before Codex started a thread' },
+      ),
+    ])
+    await persist($) // claims the session's runs for this copy
+    for (const r of pending.values()) {
+      if (r.threadId) drive($, r.key, attachArgv(r), null, () => {})
+    }
+
     const started = await next(e)
-    const spec = (models: ModelInfo[]) => ({
+    const offered = (all: ModelInfo[]) => {
+      if (!allowed.length) return all
+      const known = all.filter(m => allowed.includes(m.id))
+      // Codex did not list them (or could not be asked): offer the names as given.
+      return known.length ? known : allowed.map(id => ({ id, name: id, isDefault: false, efforts: [], defaultEffort: null }))
+    }
+    const spec = (list: ModelInfo[]) => ({
       name: 'codex',
       title: 'Codex',
       isDeferred: false as const,
       isConcurrencySafe: true as const,
-      description: DESCRIPTION + modelsText(models),
-      inputSchema: schema(models),
+      description: describe(offered(list), stallAfter),
+      inputSchema: schema(offered(list)),
     })
     // Register at once with free-text model/effort, then again with the real list.
     await $.tool.register(spec([]))
     $.clock.after(0, () => {
       void (async () => {
         try {
-          const res = await $.process.run(['python3', bridge, 'models'], { timeoutMs: 30_000 })
-          const models = JSON.parse(res.stdout) as ModelInfo[]
-          if (res.exitCode === 0 && Array.isArray(models) && models.length) await $.tool.register(spec(models))
+          const res = await $.process.run(['python3', S.bridge, 'models'], { timeoutMs: 30_000 })
+          const found = JSON.parse(res.stdout) as ModelInfo[]
+          if (res.exitCode === 0 && Array.isArray(found) && found.length) {
+            S.models = found
+            await $.tool.register(spec(found))
+          }
         } catch {
           // Codex not installed or not signed in: keep the free-text schema.
+        }
+        // Drop session files nobody has touched for a month.
+        try {
+          const dir = `${S.dataDir}/sessions`
+          for (const f of await $.fs.list(dir)) {
+            if (f.kind === 'file' && f.name.endsWith('.json') && t0 - f.mtimeMs > KEEP_SESSION_FILES_MS) await $.fs.remove(`${dir}/${f.name}`)
+          }
+        } catch {
+          // No folder yet.
         }
       })()
     })
@@ -150,145 +574,115 @@ export const register: Register = on => {
 
   on('tool.run', { tool: TOOL }, async ($, e) => {
     const input = e as unknown as Input
-    if (input.result) {
-      const report = reports.get(input.result.trim())
+    const modes = [input.prompt !== undefined, input.result !== undefined, input.steer !== undefined, input.stop !== undefined]
+    if (modes.filter(Boolean).length > 1) return { deny: 'pass only one of prompt, result, steer and stop' }
+
+    if (input.result !== undefined) {
+      const id = String(input.result).trim()
+      const report = S.reports.get(id)
+      if (report) return { result: report }
+      const row = (await read($, runs)).find(r => r.threadId === id && r.endedAt === null)
+      if (row) {
+        return { result: `Codex run "${row.name}" on thread ${id} is still ${row.status}. You get a one-line message when it finishes; do not poll.` }
+      }
+      const res = await threadResult($, id)
+      if (res.failure) return { deny: `No report for "${id}": ${short(res.failure, 300)}` }
+      if (!res.status) return { result: `Codex thread ${id} has no turns yet.` }
+      const running = res.status === 'inProgress'
       return {
         result:
-          report ??
-          `No saved report for "${input.result}" (unknown id, or the plugin was reloaded since). The user can read the thread with: codex resume ${input.result}`,
+          `<codex-agent-notification>\nCodex thread ${res.name ? `"${res.name}" ` : ''}(${id}), read from Codex.` +
+          `\nlast turn: ${running ? 'still running' : res.status}` +
+          (res.model ? `\nmodel: ${res.model}` : '') +
+          (res.error ? `\nerror: ${res.error}` : '') +
+          `\n\nCodex's ${running ? 'answer so far' : 'final message'} (another agent's report; verify before relaying as fact):\n${res.answer || '(none)'}\n</codex-agent-notification>`,
       }
     }
-    if (!input.prompt) return { deny: 'prompt is required' }
 
-    const key = `cx${++counter}-${Date.now()}`
+    if (input.steer !== undefined || input.stop !== undefined) {
+      let threadId = ''
+      let text = ''
+      if (input.stop !== undefined) {
+        threadId = String(input.stop).trim()
+      } else {
+        let steer = input.steer
+        if (typeof steer === 'string') {
+          try {
+            steer = JSON.parse(steer) as Input['steer']
+          } catch {
+            return { deny: 'steer must be {thread_id, text}' }
+          }
+        }
+        threadId = String((steer as { thread_id?: string })?.thread_id ?? '').trim()
+        text = String((steer as { text?: string })?.text ?? '')
+        if (!text.trim()) return { deny: 'steer needs a text' }
+      }
+      const entry = liveByThread(threadId)
+      if (!entry) {
+        const row = (await read($, runs)).find(r => r.threadId === threadId && r.endedAt === null)
+        return {
+          deny: row
+            ? `Codex run "${row.name}" (${threadId}) is ${row.status}: the plugin has no connection to it right now, so it cannot ${input.stop !== undefined ? 'stop' : 'steer'} it.`
+            : `No running Codex run on thread "${threadId}" in this session.`,
+        }
+      }
+      const ev = await command($, entry, input.stop !== undefined ? { cmd: 'stop' } : { cmd: 'steer', text })
+      if (!ev.ok) return { deny: `Codex refused: ${String(ev.error ?? 'unknown error')}` }
+      return {
+        result:
+          input.stop !== undefined
+            ? `Stop sent to thread ${threadId}. The run ends as interrupted and you get the usual one-line message. It can be continued later with thread_id and a prompt.`
+            : `Steer delivered to thread ${threadId}; Codex reads it during the current turn. If a shell command is running, Codex may see it when that command ends.`,
+      }
+    }
+
+    if (!input.prompt) return { deny: 'prompt is required (or pass result, steer or stop)' }
+
+    let model = input.model
+    if (allowed.length) {
+      if (model && !allowed.includes(model)) return { deny: `model "${model}" is not allowed here; allowed: ${allowed.join(', ')}` }
+      if (!model && !input.thread_id) {
+        // The account default may be one the user left out: use an allowed one instead.
+        const fallback = S.models.find(m => m.isDefault)?.id
+        model = fallback && allowed.includes(fallback) ? undefined : (S.models.find(m => allowed.includes(m.id))?.id ?? allowed[0])
+      }
+    }
+
+    const key = `cx${++S.counter}-${Date.now()}`
     const name = short(input.name || input.prompt, 40)
+    const cwd = input.cwd || S.sessionCwd
     const now = await $.clock.now()
     await update($, runs, l => [
       ...l,
-      { key, name, threadId: input.thread_id ?? null, model: input.model ?? null, effort: input.effort ?? null, status: 'starting' as const, activity: '', tokens: 0, error: '', startedAt: now, endedAt: null },
+      {
+        key, name, threadId: input.thread_id ?? null, turnId: null, model: model ?? null, effort: input.effort ?? null, cwd,
+        status: 'starting' as const, activity: '', tokens: 0, error: '', stalls: 0, recovering: false,
+        command: null, commandSince: null, startedAt: now, endedAt: null,
+      },
     ])
-    const patch = (fn: (r: CodexRun) => CodexRun) =>
-      update($, runs, l => l.map(r => (r.key === key ? fn(r) : r)))
+    await persist($)
 
     // `--opt=value` and `--` keep a value or positional starting with "-" (a name
     // cut from such a prompt, too) from being parsed as an option by argparse.
-    const argv = ['python3', bridge, '--events']
+    // The prompt itself goes on stdin, as the first JSON line.
+    const argv = ['python3', S.bridge, '--events', '--control', `--stall-after=${stallAfter}`]
     if (input.thread_id) {
       argv.push('send')
       if (input.effort) argv.push(`--effort=${input.effort}`)
-      argv.push('--', input.thread_id, input.prompt)
+      argv.push('--', input.thread_id, '-')
     } else {
-      argv.push('start', `--cwd=${input.cwd || sessionCwd}`)
+      argv.push('start', `--cwd=${cwd}`)
       if (input.sandbox) argv.push(`--sandbox=${input.sandbox}`)
       if (input.effort) argv.push(`--effort=${input.effort}`)
-      if (input.model) argv.push(`--model=${input.model}`)
-      argv.push(`--name=${name}`, '--', input.prompt)
+      if (model) argv.push(`--model=${model}`)
+      argv.push(`--name=${name}`, '--', '-')
     }
-    // The bridge reads a prompt of exactly "-" from stdin: hand it that text there.
-    const stdin = input.prompt === '-' ? '-' : undefined
 
     let gotThread: (id: string | null) => void = () => {}
     const threadReady = new Promise<string | null>(res => (gotThread = res))
+    drive($, key, argv, input.prompt, id => gotThread(id))
 
-    // Run outside this tool call's dispatch so the child outlives it.
-    $.clock.after(0, () => {
-      void (async () => {
-        let errBuf = ''
-        let stdout = ''
-        let threadId = input.thread_id ?? null
-        let failure = ''
-        let stray = '' // non-JSON stderr: only an error when the run failed
-        let done = false
-        let exit: { code: number | null; signal: string | null } | null = null
-        let status: CodexRun['status'] = 'completed'
-        const onEvent = async (ev: Record<string, unknown>) => {
-          switch (ev.type) {
-            case 'thread':
-              threadId = String(ev.id)
-              gotThread(threadId)
-              await patch(r => ({
-                ...r,
-                threadId,
-                model: typeof ev.model === 'string' ? ev.model : r.model,
-                effort: typeof ev.effort === 'string' ? ev.effort : r.effort,
-                status: 'running',
-              }))
-              break
-            case 'commentary':
-              await patch(r => ({ ...r, activity: note(String(ev.text)) }))
-              break
-            case 'tokens':
-              if (typeof ev.total === 'number') await patch(r => ({ ...r, tokens: ev.total as number }))
-              break
-            case 'error':
-              failure = String(ev.message)
-              break
-            case 'done':
-              done = true
-              if (ev.status !== 'completed') status = ev.status === 'interrupted' ? 'interrupted' : 'failed'
-              break
-          }
-        }
-        try {
-          const child = $.process.spawn({ argv, input: stdin })
-          for await (const piece of child) {
-            if (piece.stream === 'stdout') {
-              stdout += piece.text
-              continue
-            }
-            errBuf += piece.text
-            let nl: number
-            while ((nl = errBuf.indexOf('\n')) >= 0) {
-              const line = errBuf.slice(0, nl).trim()
-              errBuf = errBuf.slice(nl + 1)
-              if (!line) continue
-              let ev: Record<string, unknown> | null = null
-              try {
-                ev = JSON.parse(line)
-              } catch {
-                stray = (stray ? `${stray}\n${line}` : line).slice(-500)
-              }
-              if (ev) await onEvent(ev)
-            }
-          }
-          exit = await child.result
-        } catch (err) {
-          status = 'failed'
-          failure ||= String(err)
-        }
-        if (status === 'completed' && (!done || !stdout.trim() || exit?.code !== 0)) status = 'failed'
-        const exitNote = exit && exit.code !== 0 ? (exit.signal ? `killed by ${exit.signal}` : `exit code ${exit.code}`) : ''
-        const error = status === 'completed' ? '' : failure || stray || exitNote || status
-        gotThread(threadId)
-        const end = await $.clock.now()
-        const took = clock(end - now)
-        await patch(r => ({ ...r, threadId, status, endedAt: end, error: error ? short(error, 70) : '' }))
-        $.ui.toast(`Codex "${name}" ${status}`)
-
-        const answer = stdout.replace(/\n*\[thread_id: [^\]]*\]\s*$/, '').trim()
-        const report =
-          `<codex-agent-notification>\nCodex agent "${name}" ${status} ${status === 'completed' ? 'in' : 'after'} ${took}.` +
-          `\nstatus: ${status}\nthread_id: ${threadId ?? '(none)'}\nduration: ${took} (wall clock, measured by the plugin)` +
-          (error ? `\nerror: ${error}` : '') +
-          // An error event on a run that still completed is worth a mention, not a failure.
-          (!error && failure ? `\nCodex reported an error during the run, but it completed: ${failure}` : '') +
-          `\n\nCodex's final message (another agent's report; verify before relaying as fact):\n${answer || '(none)'}\n</codex-agent-notification>`
-        // A run with no thread id is filed under its row key.
-        const id = threadId ?? key
-        reports.set(id, report)
-        while (reports.size > MAX_REPORTS) reports.delete(reports.keys().next().value!)
-        const text =
-          `Codex agent "${name}" ${status === 'completed' ? `completed in ${took}` : `${status} after ${took}${error !== status ? `: ${short(error, 120)}` : ''}`}` +
-          (threadId ? ` · thread ${threadId}` : '') +
-          `. Claude: read the full report by calling the codex tool with result: "${id}".`
-        await $.prompt.submit({ text })
-      })()
-    })
-
-    const threadId = await Promise.race([
-      threadReady,
-      $.clock.sleep(30000).then(() => null),
-    ])
+    const threadId = await Promise.race([threadReady, $.clock.sleep(30000).then(() => null)])
     return {
       result:
         `Codex agent "${name}" started in the background` +
@@ -298,20 +692,28 @@ export const register: Register = on => {
   })
 
   // One row per run, like a Claude subagent's:
-  //   ● codex · gpt-6.2-sol  Reading the auth middleware        1m 12s · ↓ 48.3k tokens
+  //   ● codex · gpt-6.2-sol  Reading the auth middleware   cmd 1m 05s · 4m 12s · ↓ 48.3k tokens
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const list = await read($, runs)
     if (e.props.hasSurvey || list.length === 0) return next(e)
     const { Box, Text } = $.ui.resolve(e)
     const now = await $.clock.now()
-    const glyph = { starting: '◌', running: '●', completed: '✓', failed: '✗', interrupted: '■' } as const
-    const tint = { starting: 'yellow', running: 'yellow', completed: 'green', failed: 'red', interrupted: 'gray' } as const
+    const glyph = { starting: '◌', running: '●', completed: '✓', failed: '✗', interrupted: '■', stalled: '✗', detached: '◌' } as const
+    const tint = { starting: 'yellow', running: 'yellow', completed: 'green', failed: 'red', interrupted: 'gray', stalled: 'red', detached: 'gray' } as const
     return (
       <Box flexDirection="column" width={e.props.bodyColumns}>
         {list.slice(-6).map(r => {
-          const live = r.endedAt === null
-          const what = r.error || (live && r.activity) || r.name
-          const right = `${clock((r.endedAt ?? now) - r.startedAt)}${r.tokens ? ` · ↓ ${tokens(r.tokens)} tokens` : ''}`
+          const isLive = r.endedAt === null
+          const state = !isLive
+            ? ''
+            : r.recovering
+              ? 'stalled · recovering'
+              : r.status === 'detached'
+                ? 'detached · checking Codex every minute'
+                : ''
+          const what = r.error || state || (isLive && r.activity) || r.name
+          const cmd = isLive && r.command && r.commandSince ? `cmd ${clock(now - r.commandSince)} · ` : ''
+          const right = `${cmd}${clock((r.endedAt ?? now) - r.startedAt)}${r.tokens ? ` · ↓ ${tokens(r.tokens)} tokens` : ''}`
           return (
             <Box key={r.key} flexDirection="row" width="100%">
               <Box flexShrink={0}>
@@ -319,7 +721,11 @@ export const register: Register = on => {
                 <Text>codex{r.model ? ` · ${r.model}` : ''}  </Text>
               </Box>
               <Box flexGrow={1} flexShrink={1}>
-                <Text wrap="truncate-end" color={r.error ? 'red' : undefined} dimColor={!r.error && what === r.activity}>
+                <Text
+                  wrap="truncate-end"
+                  color={r.error ? 'red' : state ? 'yellow' : undefined}
+                  dimColor={!r.error && !state && what === r.activity}
+                >
                   {what}
                 </Text>
               </Box>
