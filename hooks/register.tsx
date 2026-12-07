@@ -337,7 +337,11 @@ async function finish(
   try {
     await finishRow($, key, row, end)
   } finally {
-    if (row.threadId) S.finishing.delete(row.threadId)
+    if (row.threadId) {
+      S.finishing.delete(row.threadId)
+      // A wait that arrived while the wake message or the save was on its way.
+      release(row.threadId, S.reports.get(row.threadId)?.text)
+    }
   }
 }
 
@@ -637,7 +641,7 @@ function drive($: Ctx, key: string, argv: string[], prompt: string | null, gotTh
 }
 
 /** Writes one command to a live run's bridge and waits for its ack. */
-async function command($: Ctx, entry: Live, cmd: Record<string, unknown>) {
+async function command($: Ctx, entry: Live, cmd: Record<string, unknown>, signal?: AbortSignal) {
   const id = `c${++S.counter}`
   const ack = new Promise<BridgeEvent>(resolve => entry.acks.set(id, resolve))
   try {
@@ -646,9 +650,12 @@ async function command($: Ctx, entry: Live, cmd: Record<string, unknown>) {
     entry.acks.delete(id)
     return { ok: false, error: `could not reach the run: ${String(err)}` } as BridgeEvent
   }
-  const ev = await Promise.race([ack, $.clock.sleep(ACK_MS).then(() => ({ ok: false, error: `no answer from the run in ${ACK_MS / 1000} s` }) as BridgeEvent)])
+  // Block as wait does: a $.clock wait would run the hook out of its time budget.
+  const outcome = await hold($, ACK_MS, ack, signal)
   entry.acks.delete(id)
-  return ev
+  if (outcome === 'done') return ack
+  const why = outcome === 'timeout' ? `no answer from the run in ${ACK_MS / 1000} s` : outcome === 'aborted' ? 'the call was cancelled' : 'the plugin was reloaded'
+  return { ok: false, error: `${why}; the ${String(cmd.cmd)} may or may not have reached Codex` } as BridgeEvent
 }
 
 /**
@@ -674,21 +681,28 @@ async function hold($: Ctx, ms: number, until: Promise<unknown>, signal?: AbortS
     const left = end - (await $.clock.now())
     if (left <= 0) return 'timeout'
     let token: Child
-    try {
-      const secs = Math.min(Math.ceil(left / 1000), 600)
-      token = (await $.process.open({ argv: ['python3', S.bridge, 'sleep', String(secs)] })).token
-    } catch {
-      return 'broken'
-    }
+    const secs = Math.min(Math.ceil(left / 1000), 600)
+    const opened = await $.process.open({ argv: ['python3', S.bridge, 'sleep', String(secs)] }).catch(() => null)
+    if (!opened) return 'broken'
+    token = opened.token
+    const startedAt = await $.clock.now()
     let failed = false
+    let exitCode: number | null = null
     const slept = (async () => {
-      for (;;) if ('exit' in (await $.process.read({ token }))) return
+      for (;;) {
+        const piece = await $.process.read({ token })
+        if ('exit' in piece) return void (exitCode = piece.exit.code)
+      }
     })().catch(() => void (failed = true))
-    await Promise.race([watched, slept, aborted])
-    await $.process.close({ token }).catch(() => {})
+    const ended = await Promise.race([watched.then(() => false), slept.then(() => true), aborted.then(() => false)])
+    if (!ended) await $.process.close({ token }).catch(() => {})
     if (settled) return 'done'
     if (signal?.aborted) return 'aborted'
-    if (failed || !(await owns($))) return 'broken'
+    // A sleeper that failed, exited non-zero (no `sleep` in an older bridge, no
+    // python) or died well before its time (a reload ends it at once) means this
+    // wait cannot go on: never spin opening sleepers.
+    const early = (await $.clock.now()) - startedAt < secs * 1000 * 0.9
+    if (failed || exitCode !== 0 || early || !(await owns($))) return 'broken'
   }
 }
 
@@ -965,7 +979,7 @@ export const register: Register = (on, options) => {
             : `No running Codex run on thread "${threadId}" in this session.`,
         }
       }
-      const ev = await command($, entry, input.stop !== undefined ? { cmd: 'stop' } : { cmd: 'steer', text })
+      const ev = await command($, entry, input.stop !== undefined ? { cmd: 'stop' } : { cmd: 'steer', text }, next.signal)
       if (!ev.ok) return { deny: `Codex refused: ${String(ev.error ?? 'unknown error')}` }
       return {
         result:

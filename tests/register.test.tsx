@@ -45,8 +45,10 @@ function world(on: On, files: Record<string, string> = {}) {
     return { value: { tool: `mcp__codex-agents__${e.name}` } }
   })
   on('ui.toast', () => ({ value: undefined }))
+  let onSubmit = () => {}
   on('prompt.submit', (_, e) => {
     submitted.push(e.text)
+    onSubmit()
     return { text: e.text }
   })
   on('process.run', (_, e) => {
@@ -61,23 +63,32 @@ function world(on: On, files: Record<string, string> = {}) {
   })
   // The engine hands the plugin tokens of its own: find a child by its argv.
   // `sleep` children are the plugin blocking a tool call; they exit on the mock clock.
-  const sleepers: FakeChild[] = []
+  const sleepers: (FakeChild & { due: number })[] = []
+  let elapsed = 0 // mock time that settle() has advanced
   const byArgv = (argv: readonly string[]) =>
     [...children, ...sleepers].findLast(c => c.argv.join('\0') === argv.join('\0'))!
   on('process.open', (_, e) => {
     const child = { argv: e.argv, sent: [], pieces: [], wake: null }
-    if (e.argv[2] === 'sleep') sleepers.push(child)
+    if (e.argv[2] === 'sleep') sleepers.push({ ...child, due: elapsed + Number(e.argv[3]) * 1000 })
     else children.push(child)
     return { value: { pid: 1000 + children.length + sleepers.length } }
   })
-  on('process.close', () => ({ value: undefined }))
+  on('process.close', (_, e) => {
+    const c = sleepers.findLast(s => s.argv.join('\0') === e.subject.argv.join('\0'))
+    if (c) sleepers.splice(sleepers.indexOf(c), 1)
+    return { value: undefined }
+  })
   on('process.send', (_, e) => {
     byArgv(e.subject.argv).sent.push(e.text)
     return { value: undefined }
   })
   // Time passing (settle with ms) ends the sleepers; the plugin then checks the clock.
-  wakeSleepers = () => {
-    for (const c of sleepers.splice(0)) push(c, { exit: { code: 0, signal: null } })
+  wakeSleepers = (ms: number) => {
+    elapsed += ms
+    for (const c of sleepers.filter(c => c.due <= elapsed)) {
+      sleepers.splice(sleepers.indexOf(c), 1)
+      push(c, { exit: { code: sleepCode, signal: null } })
+    }
   }
   on('process.read', async (_, e) => {
     const child = byArgv(e.subject.argv)
@@ -94,7 +105,11 @@ function world(on: On, files: Record<string, string> = {}) {
   }
   const stray = (child: FakeChild, text: string) => push(child, { stream: 'stderr', text: text + '\n' })
   return {
-    files, children, sleepers, submitted, runs, timeouts, registered, event, end, stray, alivePids,
+    files, children, sleepers, submitted,
+    whenSubmitted: (fn: () => void) => (onSubmit = fn),
+    killSleepers: () => {
+      for (const c of sleepers.splice(0)) push(c, { exit: { code: null, signal: 'SIGTERM' } })
+    }, runs, timeouts, registered, event, end, stray, alivePids,
     setResults: (r: Record<string, unknown>) => (results = r),
     setSession: (id: string) => (sessionId = id),
   }
@@ -106,13 +121,15 @@ const out = (r: unknown) => {
   return String(o.deny ?? o.text ?? (typeof o.result === 'string' ? o.result : JSON.stringify(o.result)))
 }
 
-let wakeSleepers = () => {}
+let wakeSleepers = (_ms: number) => {}
+/** The exit code a sleeper ends with (2: a bridge without the `sleep` command). */
+let sleepCode = 0
 
 const settle = async (clock: { advance: (ms: number) => Promise<unknown> }, ms = 0) => {
   for (let i = 0; i < 5; i++) await clock.advance(0)
   if (ms) {
     await clock.advance(ms)
-    wakeSleepers()
+    wakeSleepers(ms)
   }
   for (let i = 0; i < 5; i++) await clock.advance(0)
 }
@@ -494,8 +511,61 @@ test('a wait cut off by a reload of the plugin ends, and the run still wakes Cla
   // A new copy of the plugin claims the session's runs.
   const file = JSON.parse(w.files[FILE]!)
   w.files[FILE] = JSON.stringify({ ...file, owners: { [PID]: 'newer-copy' } })
+  w.killSleepers() // a reload ends the plugin's children at once
   await settle(clock, 1000)
   expect(out(await waiting)).toContain('cut off')
   expect(w.children.length).toBe(1)
   expect(child.argv).toContain('start')
+})
+
+test('a sleeper that exits at once (an older bridge) ends a wait instead of spinning', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on)
+  await $.session.start(start)
+  await settle(clock)
+  await launch($, clock, w, { prompt: 'p', name: 'Old bridge' }, 'T14', 'U14')
+  sleepCode = 2
+  try {
+    const waiting = $.tool.call({ tool: TOOL, wait: 'T14', timeout_s: 5 } as never)
+    await settle(clock)
+    w.killSleepers()
+    await settle(clock)
+    expect(out(await waiting)).toContain('cut off')
+    expect(w.sleepers.length).toBe(0)
+  } finally {
+    sleepCode = 0
+  }
+})
+
+test('a wait that arrives while the run is being reported still gets the report', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on)
+  let waiting: Promise<unknown> | null = null
+  // The wake message is on its way when the wait comes in.
+  w.whenSubmitted(() => void (waiting ??= $.tool.call({ tool: TOOL, wait: 'T15' } as never)))
+  await $.session.start(start)
+  await settle(clock)
+  const { child } = await launch($, clock, w, { prompt: 'p', name: 'Late waiter' }, 'T15', 'U15')
+  w.end(child, 'LATE REPORT', 'completed', 'T15')
+  await settle(clock, 1500)
+  expect(waiting).not.toBe(null)
+  expect(out(await waiting!)).toContain('LATE REPORT')
+})
+
+test('steer waits for its ack past a hook budget, by blocking on a held child', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on)
+  await $.session.start(start)
+  await settle(clock)
+  const { child } = await launch($, clock, w, { prompt: 'p', name: 'Slow ack' }, 'T16', 'U16')
+  const steer = $.tool.call({ tool: TOOL, steer: { thread_id: 'T16', text: 'x' } } as never)
+  await settle(clock)
+  expect(w.sleepers.length).toBe(1)
+  await settle(clock, 20_000)
+  w.event(child, { type: 'ack', cmd: 'steer', id: JSON.parse(child.sent.at(-1)!).id, ok: true })
+  expect(out(await steer)).toContain('Steer delivered')
+  const unanswered = $.tool.call({ tool: TOOL, steer: { thread_id: 'T16', text: 'y' } } as never)
+  await settle(clock)
+  await settle(clock, 90_000)
+  expect(out(await unanswered)).toContain('no answer from the run in 90 s')
 })
