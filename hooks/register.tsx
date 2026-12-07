@@ -205,6 +205,10 @@ const S = {
   rows: new Map<string, CodexRun>(),
   // Tool calls blocked in `wait`, by thread id: each takes the finished run's report.
   waiters: new Map<string, Set<(report: string) => void>>(),
+  // Threads whose run finish() is ending right now: a wait arriving then still gets the report.
+  finishing: new Set<string>(),
+  // A run's last progress note, to show again once it is reattached.
+  notes: new Map<string, string>(),
   // Detached runs: when Codex last showed progress (items in the turn).
   progress: new Map<string, { items: number; at: number }>(),
   saving: Promise.resolve() as Promise<void>,
@@ -325,7 +329,36 @@ async function finish(
   S.live.delete(key)
   S.progress.delete(key)
   const row = await findRow($, key)
-  if (!row || row.endedAt !== null) return
+  if (!row || row.endedAt !== null) {
+    if (row?.threadId) release(row.threadId, S.reports.get(row.threadId)?.text)
+    return
+  }
+  if (row.threadId) S.finishing.add(row.threadId)
+  try {
+    await finishRow($, key, row, end)
+  } finally {
+    if (row.threadId) S.finishing.delete(row.threadId)
+  }
+}
+
+/**
+ * Hands a finished run's report to the tool calls waiting on its thread.
+ * True when one took it (then no wake message is needed).
+ */
+function release(threadId: string, report: string | undefined) {
+  const waiting = S.waiters.get(threadId)
+  if (!waiting?.size) return false
+  S.waiters.delete(threadId)
+  for (const give of waiting) give(report ?? `The Codex run on thread ${threadId} has ended; read it with result: "${threadId}".`)
+  return true
+}
+
+async function finishRow(
+  $: Ctx,
+  key: string,
+  row: CodexRun,
+  end: { status: CodexRun['status']; error: string; answer: string; failure?: string },
+) {
   const { status, answer, failure } = end
   const error = status === 'completed' ? '' : end.error || status
   const t = await $.clock.now()
@@ -342,7 +375,10 @@ async function finish(
     commandKind: null,
     commandSince: null,
   }))
-  if (S.reported.has(key)) return persist($)
+  if (S.reported.has(key)) {
+    if (threadId) release(threadId, S.reports.get(threadId)?.text)
+    return persist($)
+  }
   S.reported.add(key)
   trimSet(S.reported, MAX_REPORTED)
   $.ui.toast(`Codex "${name}" ${status}`)
@@ -361,12 +397,7 @@ async function finish(
   while (S.reports.size > MAX_REPORTS) S.reports.delete(S.reports.keys().next().value!)
   await persist($)
   // A tool call waiting on this thread takes the report: no wake message then.
-  const waiting = threadId ? S.waiters.get(threadId) : undefined
-  if (waiting?.size) {
-    S.waiters.delete(threadId!)
-    for (const give of waiting) give(report)
-    return
-  }
+  if (threadId && release(threadId, report)) return
   const text =
     `Codex agent "${name}" ${status === 'completed' ? `completed in ${took}` : `${status} after ${took}${error !== status ? `: ${short(error, 120)}` : ''}`}` +
     (threadId ? ` · thread ${threadId}` : '') +
@@ -431,6 +462,7 @@ function watchDetached($: Ctx, key: string) {
             answer: res.answer ?? '',
           })
         }
+        if (row.activity && row.activity !== 'reconnecting') S.notes.set(key, row.activity)
         await patch($, key, r => ({ ...r, activity: 'reconnecting' }))
         return drive($, key, attachArgv(row), null, () => {})
       }
@@ -462,7 +494,9 @@ function drive($: Ctx, key: string, argv: string[], prompt: string | null, gotTh
         if (!reconnected && !['thread', 'ack', 'error', 'done'].includes(String(ev.type))) {
           // The first sign of the run after a reconnect: drop the "reconnecting" note.
           reconnected = true
-          await patch($, key, r => (r.activity === 'reconnecting' ? { ...r, activity: '' } : r))
+          const note = S.notes.get(key) ?? ''
+          S.notes.delete(key)
+          await patch($, key, r => (r.activity === 'reconnecting' ? { ...r, activity: note } : r))
         }
         switch (ev.type) {
           case 'thread':
@@ -495,6 +529,7 @@ function drive($: Ctx, key: string, argv: string[], prompt: string | null, gotTh
           case 'commentary':
             working()
             await patch($, key, r => ({ ...r, activity: note(String(ev.text)) }))
+            await persist($) // so a restart shows it again
             break
           case 'running':
             working()
@@ -616,6 +651,47 @@ async function command($: Ctx, entry: Live, cmd: Record<string, unknown>) {
   return ev
 }
 
+/**
+ * Waits for `until`, at most `ms`, without spending the calling hook's time
+ * budget. A hook's own clock stops only while a `$` call is in flight, and a
+ * `$.clock` wait does not count as one; so the wait is a read of a small bridge
+ * child that sleeps (at most 10 minutes per child). 'broken' when no child can
+ * be held, or a reload has replaced this copy of the plugin.
+ */
+async function hold($: Ctx, ms: number, until: Promise<unknown>, signal?: AbortSignal): Promise<'done' | 'timeout' | 'aborted' | 'broken'> {
+  let settled = false
+  const watched = until.then(
+    () => void (settled = true),
+    () => void (settled = true),
+  )
+  let abort: () => void = () => {}
+  const aborted = new Promise<void>(res => (abort = res))
+  signal?.addEventListener('abort', () => abort())
+  const end = (await $.clock.now()) + ms
+  for (;;) {
+    if (settled) return 'done'
+    if (signal?.aborted) return 'aborted'
+    const left = end - (await $.clock.now())
+    if (left <= 0) return 'timeout'
+    let token: Child
+    try {
+      const secs = Math.min(Math.ceil(left / 1000), 600)
+      token = (await $.process.open({ argv: ['python3', S.bridge, 'sleep', String(secs)] })).token
+    } catch {
+      return 'broken'
+    }
+    let failed = false
+    const slept = (async () => {
+      for (;;) if ('exit' in (await $.process.read({ token }))) return
+    })().catch(() => void (failed = true))
+    await Promise.race([watched, slept, aborted])
+    await $.process.close({ token }).catch(() => {})
+    if (settled) return 'done'
+    if (signal?.aborted) return 'aborted'
+    if (failed || !(await owns($))) return 'broken'
+  }
+}
+
 function attachArgv(row: CodexRun) {
   return [
     'python3', S.bridge, '--events', '--control', `--stall-after=${S.stallAfter}`,
@@ -660,6 +736,9 @@ async function adoptRuns($: Ctx, saved: SavedRun[], includeRows: boolean) {
   }
   if (!pending.size) return
   for (const r of pending.values()) {
+    // The row a reload kept has the latest note; the saved one may be older.
+    const note = [rows.find(x => x.key === r.key)?.activity, r.activity].find(a => a && a !== 'reconnecting')
+    if (r.turnId && note) S.notes.set(r.key, note)
     await putRow($, {
       ...r,
       status: r.turnId ? (r.status === 'starting' ? ('running' as const) : r.status) : r.status,
@@ -823,30 +902,28 @@ export const register: Register = (on, options) => {
     if (input.wait !== undefined) {
       const id = String(input.wait).trim()
       const row = rowByThread(id)
-      if (!row) return reportOf(id)
+      // No run going on (and none being ended right now): the report there is.
+      if (!row && !S.finishing.has(id)) return reportOf(id)
       const limit = Math.min(Math.max(Number(input.timeout_s ?? WAIT_DEFAULT_S) || WAIT_DEFAULT_S, 1), WAIT_MAX_S)
       let give: (report: string) => void = () => {}
       const got = new Promise<string>(res => (give = res))
       const set = S.waiters.get(id) ?? new Set()
       set.add(give)
       S.waiters.set(id, set)
-      const stop = () => {
-        set.delete(give)
-        if (!set.size && S.waiters.get(id) === set) S.waiters.delete(id)
-      }
       // A call cut short (the person pressed escape) stops waiting, so the run's finish wakes Claude.
-      next.signal?.addEventListener('abort', () => {
-        stop()
-        give('')
-      })
-      const report = await Promise.race([got, $.clock.sleep(limit * 1000).then(() => null)])
-      stop()
-      if (report) return { result: report }
+      const outcome = await hold($, limit * 1000, got, next.signal)
+      set.delete(give)
+      if (!set.size && S.waiters.get(id) === set) S.waiters.delete(id)
+      if (outcome === 'done') return { result: await got }
+      if (outcome === 'aborted') return { result: `Stopped waiting for thread ${id}; the run goes on.` }
+      if (outcome === 'broken') {
+        return { result: `Waiting for thread ${id} was cut off (the codex-agents plugin was reloaded); the run goes on. Call wait again.` }
+      }
       const now = rowByThread(id) ?? row
       return {
         result:
-          `Codex run "${now.name}" on thread ${id} is still ${now.status}` +
-          (now.activity ? ` (latest: ${now.activity})` : '') +
+          `Codex run ${now ? `"${now.name}" ` : ''}on thread ${id} is still ${now?.status ?? 'ending'}` +
+          (now?.activity ? ` (latest: ${now.activity})` : '') +
           ` after waiting ${limit} s. Call wait again to keep waiting.`,
       }
     }
@@ -941,7 +1018,7 @@ export const register: Register = (on, options) => {
     const threadReady = new Promise<string | null>(res => (gotThread = res))
     drive($, key, argv, input.prompt, id => gotThread(id))
 
-    const threadId = await Promise.race([threadReady, $.clock.sleep(30000).then(() => null)])
+    const threadId = (await hold($, 30_000, threadReady, next.signal)) === 'done' ? await threadReady : null
     return {
       result:
         `Codex agent "${name}" started in the background` +

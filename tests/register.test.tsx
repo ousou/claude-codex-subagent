@@ -60,15 +60,25 @@ function world(on: On, files: Record<string, string> = {}) {
     return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   // The engine hands the plugin tokens of its own: find a child by its argv.
-  const byArgv = (argv: readonly string[]) => children.findLast(c => c.argv.join('\0') === argv.join('\0'))!
+  // `sleep` children are the plugin blocking a tool call; they exit on the mock clock.
+  const sleepers: FakeChild[] = []
+  const byArgv = (argv: readonly string[]) =>
+    [...children, ...sleepers].findLast(c => c.argv.join('\0') === argv.join('\0'))!
   on('process.open', (_, e) => {
-    children.push({ argv: e.argv, sent: [], pieces: [], wake: null })
-    return { value: { pid: 1000 + children.length } }
+    const child = { argv: e.argv, sent: [], pieces: [], wake: null }
+    if (e.argv[2] === 'sleep') sleepers.push(child)
+    else children.push(child)
+    return { value: { pid: 1000 + children.length + sleepers.length } }
   })
+  on('process.close', () => ({ value: undefined }))
   on('process.send', (_, e) => {
     byArgv(e.subject.argv).sent.push(e.text)
     return { value: undefined }
   })
+  // Time passing (settle with ms) ends the sleepers; the plugin then checks the clock.
+  wakeSleepers = () => {
+    for (const c of sleepers.splice(0)) push(c, { exit: { code: 0, signal: null } })
+  }
   on('process.read', async (_, e) => {
     const child = byArgv(e.subject.argv)
     while (child.pieces.length === 0) await new Promise<void>(res => (child.wake = res))
@@ -84,7 +94,7 @@ function world(on: On, files: Record<string, string> = {}) {
   }
   const stray = (child: FakeChild, text: string) => push(child, { stream: 'stderr', text: text + '\n' })
   return {
-    files, children, submitted, runs, timeouts, registered, event, end, stray, alivePids,
+    files, children, sleepers, submitted, runs, timeouts, registered, event, end, stray, alivePids,
     setResults: (r: Record<string, unknown>) => (results = r),
     setSession: (id: string) => (sessionId = id),
   }
@@ -96,9 +106,14 @@ const out = (r: unknown) => {
   return String(o.deny ?? o.text ?? (typeof o.result === 'string' ? o.result : JSON.stringify(o.result)))
 }
 
+let wakeSleepers = () => {}
+
 const settle = async (clock: { advance: (ms: number) => Promise<unknown> }, ms = 0) => {
   for (let i = 0; i < 5; i++) await clock.advance(0)
-  if (ms) await clock.advance(ms)
+  if (ms) {
+    await clock.advance(ms)
+    wakeSleepers()
+  }
   for (let i = 0; i < 5; i++) await clock.advance(0)
 }
 
@@ -466,4 +481,21 @@ test('result answers from the saved report at once when Codex cannot be reached'
   w.setResults({}) // the bridge cannot read the thread
   expect(out(await $.tool.call({ tool: TOOL, result: T1 } as never))).toContain('KEPT')
   expect(w.timeouts.at(-1)).toBe(10_000)
+})
+
+test('a wait cut off by a reload of the plugin ends, and the run still wakes Claude', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on)
+  await $.session.start(start)
+  await settle(clock)
+  const { child } = await launch($, clock, w, { prompt: 'p', name: 'Reloaded' }, 'T13', 'U13')
+  const waiting = $.tool.call({ tool: TOOL, wait: 'T13' } as never)
+  await settle(clock)
+  // A new copy of the plugin claims the session's runs.
+  const file = JSON.parse(w.files[FILE]!)
+  w.files[FILE] = JSON.stringify({ ...file, owners: { [PID]: 'newer-copy' } })
+  await settle(clock, 1000)
+  expect(out(await waiting)).toContain('cut off')
+  expect(w.children.length).toBe(1)
+  expect(child.argv).toContain('start')
 })

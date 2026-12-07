@@ -13,6 +13,7 @@ Usage:
   codex_agent.py models                       # available models, as JSON
   codex_agent.py datadir                      # a per-user folder for saved state
   codex_agent.py alive PID                    # "yes" if that process runs, else "no"
+  codex_agent.py sleep SECONDS                # exit after that long (the plugin blocks on it)
 Prompt may be '-' to read from stdin.
 Progress goes to stderr; the final agent message goes to stdout.
 
@@ -739,6 +740,8 @@ def main():
     sub.add_parser("datadir")
     al = sub.add_parser("alive")
     al.add_argument("pid")
+    sl = sub.add_parser("sleep")
+    sl.add_argument("seconds", type=float)
     a = ap.parse_args()
     EVENTS = a.events
 
@@ -747,6 +750,11 @@ def main():
         return
     if a.cmd == "alive":
         print("yes" if alive(a.pid) else "no")
+        return
+    if a.cmd == "sleep":
+        # A tool call blocks on reading this child: time spent in a `$` call does not
+        # count against a plugin hook's time budget, while a $.clock wait does.
+        time.sleep(max(0.0, min(a.seconds, 3600.0)))
         return
     if a.cmd == "result":
         try:
