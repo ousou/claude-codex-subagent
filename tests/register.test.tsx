@@ -689,6 +689,8 @@ for (const failure of ['drop', 'reject']) test(`wake ${failure} retries once and
   const { child } = await launch($, clock, w, { prompt: 'p' }, 'TX', 'UX')
   w.end(child, 'REPORT', 'completed', 'TX')
   await settle(clock, 5000)
+  expect(w.submitted.length).toBe(1)
+  await settle(clock, 30_000)
   expect(w.submitted.length).toBe(2)
   expect(JSON.parse(w.files[FILE]!).parked).toEqual([])
   expect(JSON.stringify(w.toasts)).toContain('could not deliver')
@@ -738,7 +740,7 @@ test('a parked wake loaded mid-turn has a bounded wait', async ($, on) => {
   const report = { text: 'SAVED', turnId: 'U1' }
   const w = world(on, { [FILE]: JSON.stringify({
     owners: { [PID]: 'old' },
-    parked: [['TX', { text: 'WAKE', report, pid: PID }]],
+    parked: [['TX', { text: 'WAKE', report, pid: PID, at: -100_000 }]],
   }) }, () => 'busy')
   await $.session.start(start)
   await settle(clock, 1000)
@@ -766,4 +768,20 @@ test('an old copy cannot save after a reload takes its pending wake', async ($, 
   resume()
   await settle(clock, 2000)
   expect(w.files[FILE]).toBe(replacement)
+})
+
+test('load prunes dead owners and retains live owners', async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on, { [FILE]: JSON.stringify({
+    owners: { [PID]: 'old', dead: 'gone', live: 'present' },
+    parked: [['OTHER', { text: 'OTHER', report: { text: 'report', turnId: null }, pid: 'live' }]],
+  }) })
+  w.alivePids.add('live')
+  await $.session.start(start)
+  await settle(clock)
+  const owners = JSON.parse(w.files[FILE]!).owners
+  expect(owners.dead).toBe(undefined)
+  expect(owners.live).toBe('present')
+  expect(owners[PID]).not.toBe('old')
+  expect(w.runs.filter(argv => argv[2] === 'alive' && argv[3] === 'live').length).toBe(1)
 })

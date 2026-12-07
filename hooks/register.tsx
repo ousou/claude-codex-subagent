@@ -9,6 +9,7 @@ const TOOL = 'mcp__codex-agents__codex'
 const LINGER_MS = 60_000
 // Longer than the bridge's own wait for the daemon (60 s), so its answer comes first.
 const ACK_MS = 90_000
+const WAKE_RETRY_MS = 30_000
 const WAKE_MAX_MS = 90_000
 const MAIN_TURN_WAKE_MAX_MS = 30 * 60_000
 const POLL_MS = 60_000
@@ -59,7 +60,7 @@ type SavedRun = CodexRun & { pid?: string }
  * again: the runs still going, the last reports, the runs already reported,
  * and per process the copy of the plugin that owns its runs.
  */
-type Wake = { text: string; report: Report; pid: string; at?: number; attempts?: number }
+type Wake = { text: string; report: Report; pid: string; at?: number; attempts?: number; retryAt?: number }
 
 type Saved = {
   owners?: Record<string, string>
@@ -249,7 +250,7 @@ function trimSet(set: Set<string>, max: number) {
  * session id changed (/clear, /resume), the runs move to the new id's file,
  * and runs saved there that nobody runs are picked up.
  */
-function persist($: Ctx) {
+function persist($: Ctx, alive?: Map<string, boolean>) {
   S.saving = S.saving.then(async () => {
     try {
       const id = await $.session.id()
@@ -269,6 +270,14 @@ function persist($: Ctx) {
       const path = sessionFile(id)
       if (!path) return
       const saved = await loadFile($, path)
+      const owners = { ...saved.owners }
+      if (alive) {
+        for (const pid of Object.keys(owners)) {
+          if (pid === S.pid) continue
+          if (!alive.has(pid)) alive.set(pid, await processAlive($, pid))
+          if (!alive.get(pid)) delete owners[pid]
+        }
+      }
       const mine = [...S.rows.values()]
       for (const k of saved.reported ?? []) S.reported.add(k)
       trimSet(S.reported, MAX_REPORTED)
@@ -284,7 +293,7 @@ function persist($: Ctx) {
       const next: Saved = {
         // Keep ownership even when only a parked wake remains.
         owners: {
-          ...saved.owners,
+          ...owners,
           [S.pid]: S.gen,
         },
         runs: [...others, ...mine.map(r => ({ ...r, pid: S.pid }))],
@@ -382,6 +391,7 @@ async function flushWakes($: Ctx) {
     for (const [id, wake] of S.parked) {
       const status = (await $.session.info()).state?.status
       const now = await $.clock.now()
+      if (wake.retryAt !== undefined && now < wake.retryAt) continue
       if (status === 'idle') S.mainTurn = 'idle'
       if (status === 'waiting') break
       const limit = S.mainTurn === 'running' ? MAIN_TURN_WAKE_MAX_MS : WAKE_MAX_MS
@@ -391,10 +401,11 @@ async function flushWakes($: Ctx) {
       try {
         delivered = (await $.prompt.submit({ text: wake.text })).drop === undefined
       } catch {
-        // Retry once on a later tick; the full report stays available.
+        // Retry once after 30 seconds; the full report stays available.
       }
       if (!(await owns($)) || S.parked.get(id) !== wake) continue
       wake.attempts = (wake.attempts ?? 0) + 1
+      if (!delivered) wake.retryAt = now + WAKE_RETRY_MS
       if (delivered || wake.attempts >= 2) {
         S.parked.delete(id)
         if (!delivered) $.ui.toast('Codex could not deliver its finish notice; read the report with result.')
@@ -876,13 +887,13 @@ export const register: Register = (on, options) => {
     for (const [id, wake] of saved.parked ?? []) {
       if (wake.pid !== S.pid && !alive.has(wake.pid)) alive.set(wake.pid, await processAlive($, wake.pid))
       if (wake.pid === S.pid || !alive.get(wake.pid)) {
-        S.parked.set(id, { ...wake, pid: S.pid, at: wake.at ?? loadedAt })
+        S.parked.set(id, { ...wake, pid: S.pid, at: loadedAt })
         S.reports.set(id, wake.report)
       }
     }
     const t0 = await $.clock.now()
     await adoptRuns($, saved.runs ?? [], true)
-    await persist($) // claims the session's runs for this copy
+    await persist($, alive) // claims the session's runs and prunes dead owners
 
     const started = await next(e)
     void flushWakes($).catch(() => {})
