@@ -193,9 +193,9 @@ const S = {
   dataDir: '',
   models: [] as ModelInfo[],
   // Full reports of finished runs, by thread id, for the model to read with
-  // `result`. A plugin's hooks don't hear the prompts it submits itself, so the
-  // report can't ride along as context on the completion line. Saved with the
-  // session's runs; `result` reads Codex's own thread when it is newer.
+  // `result`. Saved with the session's runs; `result` reads Codex's own
+  // thread when it is newer. Other hooks in this plugin hear its submitted
+  // prompts; the submit hook can drop a wake whose report wait already took.
   reports: new Map<string, Report>(),
   // Runs whose finish message went out: never sent twice.
   reported: new Set<string>(),
@@ -206,7 +206,11 @@ const S = {
   // Tool calls blocked in `wait`, by thread id: each takes the finished run's report.
   waiters: new Map<string, Set<(report: string) => void>>(),
   // Threads whose run finish() is ending right now: a wait arriving then still gets the report.
-  finishing: new Set<string>(),
+  finishing: new Map<string, Report | undefined>(),
+  // Reports handed to wait while their finish is still in progress.
+  taken: new Set<string>(),
+  // Exact wake lines awaiting prompt delivery, by thread id.
+  wakes: new Map<string, string>(),
   // A run's last progress note, to show again once it is reattached.
   notes: new Map<string, string>(),
   // Detached runs: when Codex last showed progress (items in the turn).
@@ -333,12 +337,13 @@ async function finish(
     if (row?.threadId) release(row.threadId, S.reports.get(row.threadId)?.text)
     return
   }
-  if (row.threadId) S.finishing.add(row.threadId)
+  if (row.threadId) S.finishing.set(row.threadId, undefined)
   try {
     await finishRow($, key, row, end)
   } finally {
     if (row.threadId) {
       S.finishing.delete(row.threadId)
+      S.taken.delete(row.threadId)
       // A wait that arrived while the wake message or the save was on its way.
       release(row.threadId, S.reports.get(row.threadId)?.text)
     }
@@ -353,8 +358,16 @@ function release(threadId: string, report: string | undefined) {
   const waiting = S.waiters.get(threadId)
   if (!waiting?.size) return false
   S.waiters.delete(threadId)
+  if (report) take(threadId)
   for (const give of waiting) give(report ?? `The Codex run on thread ${threadId} has ended; read it with result: "${threadId}".`)
   return true
+}
+
+/** Marks a report delivered while its finish may still wake Claude. */
+function take(threadId: string) {
+  if (!S.finishing.get(threadId)) return
+  S.taken.add(threadId)
+  trimSet(S.taken, MAX_REPORTED)
 }
 
 async function finishRow(
@@ -397,16 +410,25 @@ async function finishRow(
   // A run with no thread id is filed under its row key.
   const id = threadId ?? key
   S.reports.delete(id)
-  S.reports.set(id, { text: report, turnId: row.turnId })
+  const saved = { text: report, turnId: row.turnId }
+  S.reports.set(id, saved)
+  if (threadId) S.finishing.set(threadId, saved)
   while (S.reports.size > MAX_REPORTS) S.reports.delete(S.reports.keys().next().value!)
   await persist($)
   // A tool call waiting on this thread takes the report: no wake message then.
-  if (threadId && release(threadId, report)) return
+  if (threadId && (release(threadId, report) || S.taken.has(threadId))) return
   const text =
     `Codex agent "${name}" ${status === 'completed' ? `completed in ${took}` : `${status} after ${took}${error !== status ? `: ${short(error, 120)}` : ''}`}` +
     (threadId ? ` · thread ${threadId}` : '') +
-    `. Claude: read the full report by calling the codex tool with result: "${id}".`
-  await $.prompt.submit({ text })
+    `. Claude: If wait already returned this run’s report, ignore this notice; otherwise read the full report by calling the codex tool with result: "${id}".`
+  if (threadId) S.wakes.set(threadId, text)
+  try {
+    await $.prompt.submit({ text })
+  } catch {
+    // The report remains available when a wake cannot be submitted.
+  } finally {
+    if (threadId && S.wakes.get(threadId) === text) S.wakes.delete(threadId)
+  }
 }
 
 /** Reads a turn of the thread (its last one, or `turnId`) from Codex. */
@@ -883,6 +905,13 @@ export const register: Register = (on, options) => {
   // Finished rows go at the next prompt, or after LINGER_MS.
   on('prompt.submit', async ($, e, next) => {
     await update($, runs, l => l.filter(r => r.endedAt === null))
+    if (e.origin.kind === 'plugin' && e.origin.name === $.plugin.name) {
+      for (const [id, text] of S.wakes) {
+        if (e.text === text && S.taken.delete(id)) {
+          return { drop: 'Codex finish notice skipped: wait already returned the report' }
+        }
+      }
+    }
     return next(e)
   })
 
@@ -916,6 +945,12 @@ export const register: Register = (on, options) => {
     if (input.wait !== undefined) {
       const id = String(input.wait).trim()
       const row = rowByThread(id)
+      // A finish may still be waiting for its wake prompt to enter the session.
+      const saved = S.finishing.get(id)
+      if (!row && saved) {
+        take(id)
+        return { result: saved.text }
+      }
       // No run going on (and none being ended right now): the report there is.
       if (!row && !S.finishing.has(id)) return reportOf(id)
       const limit = Math.min(Math.max(Number(input.timeout_s ?? WAIT_DEFAULT_S) || WAIT_DEFAULT_S, 1), WAIT_MAX_S)

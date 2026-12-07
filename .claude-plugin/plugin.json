@@ -1,6 +1,6 @@
 {
   "name": "codex-agents",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Run OpenAI Codex as background subagents, with live rows above the prompt",
   "author": {
     "name": "ousou"

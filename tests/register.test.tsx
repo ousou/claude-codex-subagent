@@ -1,7 +1,7 @@
 // Runs under `claude plugin test .`: the plugin's hooks against a fake
 // bridge (process.open/read/send answered from memory) and a fake file system.
 import { expect, mock, test } from 'claude-code/testing'
-import type { ChildPiece, On } from 'claude-code'
+import type { ChildPiece, On, PromptSubmitInput, PromptSubmitResult } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 
 const TOOL = 'mcp__codex-agents__codex'
@@ -17,6 +17,10 @@ type FakeChild = { argv: readonly string[]; sent: string[]; pieces: Piece[]; wak
 function world(on: On, files: Record<string, string> = {}) {
   const children: FakeChild[] = []
   const submitted: string[] = []
+  const delivered: string[] = []
+  const submissions: PromptSubmitResult[] = []
+  let deliver: ((e: PromptSubmitInput) => Promise<PromptSubmitResult>) | undefined
+  let entering = false
   const runs: string[][] = []
   const timeouts: (number | undefined)[] = []
   let results: Record<string, unknown> = {}
@@ -45,11 +49,23 @@ function world(on: On, files: Record<string, string> = {}) {
     return { value: { tool: `mcp__codex-agents__${e.name}` } }
   })
   on('ui.toast', () => ({ value: undefined }))
-  let onSubmit = () => {}
-  on('prompt.submit', (_, e) => {
+  let onSubmit: () => void | Promise<void> = () => {}
+  on('prompt.submit', async (_, e) => {
+    if (entering) {
+      delivered.push(e.text)
+      return { text: e.text }
+    }
     submitted.push(e.text)
-    onSubmit()
-    return { text: e.text }
+    await onSubmit()
+    if (!deliver) return { text: e.text }
+    entering = true
+    try {
+      const result = await deliver(e)
+      submissions.push(result)
+      return result
+    } finally {
+      entering = false
+    }
   })
   on('process.run', (_, e) => {
     runs.push([...e.argv])
@@ -105,8 +121,9 @@ function world(on: On, files: Record<string, string> = {}) {
   }
   const stray = (child: FakeChild, text: string) => push(child, { stream: 'stderr', text: text + '\n' })
   return {
-    files, children, sleepers, submitted,
-    whenSubmitted: (fn: () => void) => (onSubmit = fn),
+    files, children, sleepers, submitted, delivered, submissions,
+    deliverWith: (fn: typeof deliver) => (deliver = fn),
+    whenSubmitted: (fn: () => void | Promise<void>) => (onSubmit = fn),
     killSleepers: () => {
       for (const c of sleepers.splice(0)) push(c, { exit: { code: null, signal: 'SIGTERM' } })
     }, runs, timeouts, registered, event, end, stray, alivePids,
@@ -537,19 +554,64 @@ test('a sleeper that exits at once (an older bridge) ends a wait instead of spin
   }
 })
 
-test('a wait that arrives while the run is being reported still gets the report', async ($, on) => {
+for (const status of ['completed', 'failed']) test(`a main-session wait takes the ${status} report while the wake prompt is still pending`, async ($, on) => {
   const clock = mock.clock(on)
   const w = world(on)
-  let waiting: Promise<unknown> | null = null
-  // The wake message is on its way when the wait comes in.
-  w.whenSubmitted(() => void (waiting ??= $.tool.call({ tool: TOOL, wait: 'T15' } as never)))
+  w.deliverWith(e => $.prompt.submit(e))
+  let enter = () => {}
+  const idle = new Promise<void>(resolve => (enter = resolve))
+  let entered = false
+  w.whenSubmitted(async () => {
+    await idle
+    entered = true
+  })
   await $.session.start(start)
   await settle(clock)
   const { child } = await launch($, clock, w, { prompt: 'p', name: 'Late waiter' }, 'T15', 'U15')
-  w.end(child, 'LATE REPORT', 'completed', 'T15')
+  w.end(child, 'LATE REPORT', status, 'T15')
   await settle(clock, 1500)
-  expect(waiting).not.toBe(null)
-  expect(out(await waiting!)).toContain('LATE REPORT')
+  expect(w.submitted.length).toBe(1)
+  expect(entered).toBe(false)
+  let report: string | undefined
+  const waiting = $.tool.call({ tool: TOOL, wait: 'T15' } as never).then(r => (report = out(r)))
+  await settle(clock)
+  expect(report).toContain('LATE REPORT')
+  expect(report).toContain(`status: ${status}`)
+  expect(w.sleepers.length).toBe(0)
+  expect(entered).toBe(false)
+  expect(w.submitted[0]).toContain('If wait already returned this run’s report, ignore this notice')
+  enter()
+  await settle(clock)
+  await waiting
+  expect(entered).toBe(true)
+  expect(w.submitted.length).toBe(1)
+  expect(w.delivered.length).toBe(0)
+  expect(w.submissions[0]).toEqual({ drop: 'Codex finish notice skipped: wait already returned the report' })
+})
+
+for (const reject of [false, true]) test(`a pending wake ${reject ? 'rejection preserves the report' : 'enters when wait has not taken the report'}`, async ($, on) => {
+  const clock = mock.clock(on)
+  const w = world(on)
+  w.deliverWith(e => $.prompt.submit(e))
+  let enter = () => {}
+  const idle = new Promise<void>(resolve => (enter = resolve))
+  w.whenSubmitted(async () => {
+    await idle
+    if (reject) throw new Error('wake rejected')
+  })
+  await $.session.start(start)
+  await settle(clock)
+  const { child } = await launch($, clock, w, { prompt: 'p', name: 'Pending wake' }, 'T17', 'U17')
+  w.end(child, 'SAVED REPORT', 'completed', 'T17')
+  await settle(clock, 1500)
+  expect(w.submitted.length).toBe(1)
+  expect(w.delivered.length).toBe(0)
+  enter()
+  await settle(clock)
+  expect(w.delivered.length).toBe(reject ? 0 : 1)
+  if (!reject) expect(w.submissions[0]).toEqual({ text: w.submitted[0] })
+  expect(out(await $.tool.call({ tool: TOOL, wait: 'T17' } as never))).toContain('SAVED REPORT')
+  expect(out(await $.tool.call({ tool: TOOL, result: 'T17' } as never))).toContain('SAVED REPORT')
 })
 
 test('steer waits for its ack past a hook budget, by blocking on a held child', async ($, on) => {

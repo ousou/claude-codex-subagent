@@ -89,6 +89,10 @@ CODEX_AGENT_TEST_WITHHOLD_EVENTS_AFTER=2 python3 bridge/codex_agent.py --stall-a
 
 `tsconfig.json` extends `.claude-plugin/types/tsconfig.json`, which Claude Code generates along with the plugin API types when it loads the plugin for development. That folder is not in the repo, so editor type-checking works only once Claude Code has generated it.
 
+## Changelog
+
+- 0.4.1: `wait` returns saved reports while a finish notice is queued; late notices tell Claude to ignore reports already delivered by `wait`.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
