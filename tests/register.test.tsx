@@ -265,7 +265,7 @@ const savedRun = (over: Record<string, unknown>) => ({
 
 test('a reload reattaches saved runs to their own turn, and result falls back to Codex', async ($, on) => {
   const clock = mock.clock(on, { now: 5000 })
-  const w = world(on, { [FILE]: JSON.stringify({ owners: { [PID]: 'previous-copy' }, runs: [savedRun({ recovering: true })], reports: [] }) })
+  const w = world(on, { [FILE]: JSON.stringify({ owners: { [PID]: 'previous-copy' }, runs: [savedRun({ recovering: true, fast: true })], reports: [] }) })
   w.setResults({ OLD: { threadId: 'OLD', name: 'older', model: 'm-b', threadStatus: 'notLoaded', turnId: 'X', status: 'completed', error: '', answer: 'PONG' } })
   await $.session.start(start)
   await settle(clock)
@@ -274,6 +274,7 @@ test('a reload reattaches saved runs to their own turn, and result falls back to
   expect(child.argv).toContain('--stalls=1')
   expect(child.argv).toContain('--turn=U4')
   expect(child.argv).toContain('--recovering')
+  expect(child.argv).toContain('--fast')
   expect(child.argv.at(-1)).toBe('T4')
   expect(JSON.parse(w.files[FILE]!).owners[PID]).not.toBe('previous-copy')
   w.event(child, { type: 'thread', id: 'T4' })
@@ -784,4 +785,29 @@ test('load prunes dead owners and retains live owners', async ($, on) => {
   expect(owners.live).toBe('present')
   expect(owners[PID]).not.toBe('old')
   expect(w.runs.filter(argv => argv[2] === 'alive' && argv[3] === 'live').length).toBe(1)
+})
+
+test('Fast is passed for new runs and follow-ups, but only with prompt', async ($, on) => {
+  const clock = mock.clock(on, { now: 1000 })
+  const w = world(on)
+  await $.session.start(start)
+  await settle(clock)
+  for (const [i, input] of [
+    { prompt: 'fast new', fast: true },
+    { prompt: 'fast follow-up', thread_id: 'OLD', fast: true },
+    { prompt: 'normal follow-up', thread_id: 'OLD2' },
+    { prompt: 'explicit normal', fast: false },
+  ].entries()) {
+    const { child } = await launch($, clock, w, input, `FAST${i}`)
+    expect(child.argv.includes('--fast')).toBe(input.fast === true)
+    const saved = JSON.parse(w.files[FILE]!)
+    expect(saved.runs.at(-1).fast).toBe(input.fast === true)
+    w.end(child, 'done', 'completed', `FAST${i}`)
+    await settle(clock, 1500)
+  }
+  for (const mode of ['result', 'wait', 'steer', 'stop']) {
+    for (const fast of [true, false]) {
+      expect(out(await $.tool.call({ tool: TOOL, [mode]: 'T', fast } as never))).toContain('fast is only valid with prompt')
+    }
+  }
 })

@@ -10,7 +10,7 @@ The row shows the model, Codex's latest progress note, the elapsed time and the 
 
 ## What it adds
 
-- **A `codex` tool for Claude** (`mcp__codex-agents__codex`). Claude passes a self-contained prompt and a short name. It can also pass a working directory, a sandbox mode (`read-only`, `workspace-write` or `danger-full-access`), a model and an effort level. The tool returns at once; Codex works in the background.
+- **A `codex` tool for Claude** (`mcp__codex-agents__codex`). Claude passes a self-contained prompt and a short name. It can also pass a working directory, a sandbox mode (`read-only`, `workspace-write` or `danger-full-access`), a model, an effort level and optional `fast: true` for Codex’s Fast priority tier (about 2x speed at higher quota use). Use Fast only for models whose `model/list` lists the `priority` service tier; the tool marks these as “Fast available”. Omit `fast` or pass `false` for normal speed, including on follow-ups (`thread_id` + `prompt`). Fast cannot be combined with `result`, `wait`, `steer` or `stop`. The tool returns at once; Codex works in the background.
 - **The model list from your own Codex account.** At session start the plugin asks Codex which models you can use and which effort levels each supports, and gives Claude that list. Leaving out the model and effort uses your Codex config defaults.
 - **Follow-ups.** Claude can continue a finished run's thread with `thread_id`.
 - **Waiting for a run.** A Claude subagent gets no finish message (it goes to the main session), so it calls `wait: "<thread_id>"` (optional `timeout_s`, default 600, at most 1800): the call blocks until the run ends and returns the full report, or says the run is still going so it can wait again. A run whose report went to a waiting call sends no finish message.
@@ -91,6 +91,7 @@ CODEX_AGENT_TEST_WITHHOLD_EVENTS_AFTER=2 python3 bridge/codex_agent.py --stall-a
 
 ## Changelog
 
+- 0.4.2: Optional Fast mode for new runs and follow-ups, preserved during stall recovery and reloads. A Fast turn sends `serviceTierForTurn: "priority"`, which changes only that turn and leaves the thread's tier as it was; normal turns send no tier, as before.
 - 0.4.1: Finish notices wait for the main turn, survive reloads, and retry once if delivery fails; background Claude agents do not delay them. Unknown turn state falls back to queued delivery after 90 seconds; a known running main turn has a 30-minute safety cap. `wait` and `result` consume parked notices.
 
 ## License

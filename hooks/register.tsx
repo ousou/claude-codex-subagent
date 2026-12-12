@@ -29,6 +29,7 @@ type Input = {
   thread_id?: string
   cwd?: string
   sandbox?: string
+  fast?: boolean
   effort?: string
   model?: string
   result?: string
@@ -42,6 +43,7 @@ type ModelInfo = {
   id: string
   name: string
   isDefault: boolean
+  fast?: boolean
   efforts: string[]
   defaultEffort: string | null
 }
@@ -132,7 +134,7 @@ function describe(models: ModelInfo[], stallAfter: number): string {
   const stall = stallAfter
     ? `\nIf Codex goes silent for ${clock(stallAfter * 1000)} while no command or tool call is running, the plugin interrupts the turn and continues the thread once; a second stall ends the run as "stalled".`
     : ''
-  const lines = models.map(m => `- ${m.id}${m.isDefault ? ' (default)' : ''}${m.efforts.length ? `: effort ${m.efforts.join(', ')}` : ''}`)
+  const lines = models.map(m => `- ${m.id}${m.isDefault ? ' (default)' : ''}${m.fast ? ' (Fast available)' : ''}${m.efforts.length ? `: effort ${m.efforts.join(', ')}` : ''}`)
   const offered = models.length
     ? `\n\nModels you may use (omit model and effort to use the default):\n${lines.join('\n')}`
     : ''
@@ -142,6 +144,7 @@ When it finishes you get a one-line message; then call this tool with only resul
 If you are a subagent (the finish message goes to the main session, not to you), or you want to block until a run ends, call wait: "<thread_id>" instead (optional timeout_s, default ${WAIT_DEFAULT_S}, at most ${WAIT_MAX_S}); it returns the full report, or says the run is still going so you can wait again.
 Codex sees none of this conversation: write a self-contained prompt (goal, paths, constraints, what to report).
 Always pass name: a short label (3-5 words) for the row the user sees, like "Review auth module".
+fast: true selects Codex’s Fast service tier (about 2x speed, higher quota use), only for models whose model/list lists a priority service tier. Omit for normal speed, including follow-ups.
 To continue a finished Codex thread with its context kept, pass thread_id with the follow-up prompt.
 To redirect a running run, pass only steer: {thread_id, text}; Codex reads the text mid-turn. To end one, pass only stop: "<thread_id>"; it ends as interrupted and can be continued later with thread_id + prompt.
 sandbox: "read-only" for questions/reviews, "workspace-write" (default) to edit files in cwd, "danger-full-access" only when asked.
@@ -173,6 +176,7 @@ function schema(models: ModelInfo[]) {
       thread_id: { type: 'string', description: 'Continue this existing Codex thread instead of starting one.' },
       cwd: { type: 'string', description: 'Working directory (absolute). Defaults to the session cwd.' },
       sandbox: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'] },
+      fast: { type: 'boolean', description: 'Use the Fast priority tier: about 2x speed at higher quota use. Only for models supporting priority. Omit or false for normal speed, including follow-ups.' },
       effort: efforts.length
         ? { type: 'string', enum: efforts, description: 'Reasoning effort; must be one the chosen model supports.' }
         : { type: 'string', description: 'Reasoning effort, e.g. low, medium, high.' },
@@ -773,6 +777,7 @@ function attachArgv(row: CodexRun) {
   return [
     'python3', S.bridge, '--events', '--control', `--stall-after=${S.stallAfter}`,
     'attach', `--stalls=${row.stalls}`, ...(row.turnId ? [`--turn=${row.turnId}`] : []),
+    ...(row.fast ? ['--fast'] : []),
     ...(row.recovering ? ['--recovering'] : []), '--', row.threadId!,
   ]
 }
@@ -985,6 +990,8 @@ export const register: Register = (on, options) => {
     const modes = [input.prompt, input.result, input.steer, input.stop, input.wait].map(v => v !== undefined)
     if (modes.filter(Boolean).length > 1) return { deny: 'pass only one of prompt, result, steer, stop and wait' }
 
+    if (input.fast !== undefined && (input.prompt === undefined || [input.result, input.wait, input.steer, input.stop].some(v => v !== undefined))) return { deny: 'fast is only valid with prompt' }
+
     /** The report for a thread with no run going on: saved, or read from Codex. */
     const reportOf = async (id: string): Promise<{ result: string } | { deny: string }> => {
       const parked = S.parked.get(id)
@@ -1110,7 +1117,7 @@ export const register: Register = (on, options) => {
     const cwd = input.cwd || S.sessionCwd
     const now = await $.clock.now()
     await putRow($, {
-      key, name, threadId: input.thread_id ?? null, turnId: null, model: model ?? null, effort: input.effort ?? null, cwd,
+      key, name, threadId: input.thread_id ?? null, turnId: null, model: model ?? null, effort: input.effort ?? null, fast: input.fast === true, cwd,
       status: 'starting', activity: '', tokens: 0, error: '', stalls: 0, recovering: false,
       command: null, commandKind: null, commandSince: null, startedAt: now, endedAt: null,
     })
@@ -1122,6 +1129,7 @@ export const register: Register = (on, options) => {
     const argv = ['python3', S.bridge, '--events', '--control', `--stall-after=${stallAfter}`]
     if (input.thread_id) {
       argv.push('send')
+      if (input.fast) argv.push('--fast')
       if (input.effort) argv.push(`--effort=${input.effort}`)
       if (model) argv.push(`--model=${model}`)
       // With no model named, the bridge keeps the thread's model only if it is allowed.
@@ -1129,6 +1137,7 @@ export const register: Register = (on, options) => {
       argv.push('--', input.thread_id, '-')
     } else {
       argv.push('start', `--cwd=${cwd}`)
+      if (input.fast) argv.push('--fast')
       if (input.sandbox) argv.push(`--sandbox=${input.sandbox}`)
       if (input.effort) argv.push(`--effort=${input.effort}`)
       if (model) argv.push(`--model=${model}`)

@@ -6,6 +6,7 @@ import os
 import sys
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "bridge"))
 import codex_agent as ca  # noqa: E402
@@ -52,6 +53,40 @@ class RunTest(unittest.TestCase):
 
     def acks(self):
         return [e for e in self.events if e["type"] == "ack"]
+
+    def test_cli_fast_flags(self):
+        for command in ("start", "send", "attach"):
+            for fast in (False, True):
+                argv = ["bridge", command] + (["--fast"] if fast else [])
+                argv += ["hello"] if command == "start" else ["T", "hello"] if command == "send" else ["T"]
+                client = FakeClient()
+                client.request = lambda *args: {"thread": {"id": "T", "status": {"type": "active"},
+                                                           "turns": [{"id": "U", "status": "inProgress"}]}}
+                with self.subTest(command=command, fast=fast), patch.object(sys, "argv", argv), \
+                     patch.object(ca, "Client", return_value=client), patch.object(ca.Run, "loop"):
+                    ca.main()
+                if command != "attach":
+                    self.assertEqual(client.calls[-1][1].get("serviceTierForTurn"), "priority" if fast else None)
+                    self.assertNotIn("serviceTier", client.calls[-1][1])
+
+    def test_tiers_and_recovery(self):
+        for fast in (False, True):
+            with self.subTest(fast=fast):
+                c = FakeClient()
+                run = ca.Run(c, "T", 600, None, fast=fast)
+                run.begin_turn("go")
+                params = c.calls[-1][1]
+                self.assertNotIn("serviceTier", params)
+                self.assertEqual(params.get("serviceTierForTurn"), "priority" if fast else None)
+                run.recover()
+                self.assertEqual(c.calls[-1][1], {**params, "input": [{"type": "text", "text": ca.RECOVERY_PROMPT}]})
+
+    def test_fast_turn_failure_is_reported(self):
+        run = ca.Run(self.c, "T", 600, None, fast=True)
+        run.begin_turn("go")
+        self.c.answer("turn/start", error="unsupported service tier")
+        self.assertTrue(run.done)
+        self.assertIn("unsupported service tier", run.error)
 
     # 6: only this run's own turn ends it
     def test_old_turn_completing_does_not_end_a_new_turn(self):

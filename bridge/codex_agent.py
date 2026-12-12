@@ -311,8 +311,9 @@ def item_label(it):
 class Run:
     """One run on a thread: a turn, at most one stall recovery turn, steer and stop."""
 
-    def __init__(self, c, tid, stall_after, effort, stalls=0, model=None):
+    def __init__(self, c, tid, stall_after, effort, stalls=0, model=None, fast=False):
         self.c, self.tid, self.stall_after, self.effort, self.model = c, tid, stall_after, effort, model
+        self.fast = fast
         self.turn_id = None
         self.old_turns = set()   # turns given up on in a stall recovery
         self.early = {}          # turn/completed seen before turn/start answered: turn id -> turn
@@ -358,6 +359,9 @@ class Run:
         self.starting = True
         self.last_event = time.monotonic()
         params = {"threadId": self.tid, "input": [{"type": "text", "text": text}]}
+        # Per turn only: the thread's own tier stays as it is, so a later turn without fast runs normally.
+        if self.fast:
+            params["serviceTierForTurn"] = "priority"
         if self.effort:
             params["effort"] = self.effort
         if self.model:
@@ -710,6 +714,7 @@ def main():
     ap.add_argument("--stall-after", type=duration, default=600.0)
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("start")
+    s.add_argument("--fast", action="store_true", help="Fast priority tier (higher quota use)")
     s.add_argument("--cwd", default=os.getcwd())
     s.add_argument("--sandbox", default="workspace-write", choices=list(SANDBOX))
     s.add_argument("--model")
@@ -718,6 +723,7 @@ def main():
     s.add_argument("--name")
     s.add_argument("prompt")
     f = sub.add_parser("send")
+    f.add_argument("--fast", action="store_true", help="Fast priority tier (higher quota use)")
     f.add_argument("thread_id")
     f.add_argument("--effort")
     f.add_argument("--model", help="model for this turn (and the thread from now on)")
@@ -726,6 +732,7 @@ def main():
                         "switches to the first of these")
     f.add_argument("prompt")
     t = sub.add_parser("attach")
+    t.add_argument("--fast", action="store_true", help="Fast priority tier (higher quota use)")
     t.add_argument("thread_id")
     t.add_argument("--turn", help="the run's own turn: report this one, not a later one")
     t.add_argument("--stalls", type=int, default=0, help="stalls this run already had")
@@ -775,6 +782,7 @@ def main():
                 models.append({"id": m.get("id"), "name": m.get("displayName") or m.get("id"),
                                "isDefault": bool(m.get("isDefault")),
                                "efforts": [e for e in efforts if e],
+                               "fast": any(t.get("id") == "priority" for t in (m.get("serviceTiers") or [])),
                                "defaultEffort": m.get("defaultReasoningEffort")})
             cursor = res.get("nextCursor")
             if not cursor:
@@ -853,7 +861,7 @@ def main():
     model = res.get("model") or (res.get("thread") or {}).get("model")
     log(f"[codex thread {tid}]  watch live: codex resume {tid}")
     emit("thread", id=tid, model=model, effort=effort or res.get("reasoningEffort"))
-    run = Run(c, tid, a.stall_after, effort, getattr(a, "stalls", 0), turn_model)
+    run = Run(c, tid, a.stall_after, effort, getattr(a, "stalls", 0), turn_model, a.fast)
     if recovering:
         run.resume_recovery(*recovering)
     elif adopt:

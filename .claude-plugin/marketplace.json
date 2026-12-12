@@ -7,7 +7,7 @@
   "plugins": [
     {
       "name": "codex-agents",
-      "version": "0.4.1",
+      "version": "0.4.2",
       "source": "./",
       "author": {
         "name": "ousou"

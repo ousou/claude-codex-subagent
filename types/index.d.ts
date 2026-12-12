@@ -6,6 +6,7 @@ export type CodexRun = {
   /** This run's turn (the latest, after a stall recovery), once Codex has started it. */
   turnId: string | null
   model: string | null
+  fast?: boolean
   effort: string | null
   /** The working directory the run was started in. */
   cwd: string
