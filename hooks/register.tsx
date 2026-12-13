@@ -147,7 +147,8 @@ Always pass name: a short label (3-5 words) for the row the user sees, like "Rev
 fast: true selects Codex’s Fast service tier (about 2x speed, higher quota use), only for models whose model/list lists a priority service tier. Omit for normal speed, including follow-ups.
 To continue a finished Codex thread with its context kept, pass thread_id with the follow-up prompt.
 To redirect a running run, pass only steer: {thread_id, text}; Codex reads the text mid-turn. To end one, pass only stop: "<thread_id>"; it ends as interrupted and can be continued later with thread_id + prompt.
-sandbox: "read-only" for questions/reviews, "workspace-write" (default) to edit files in cwd, "danger-full-access" only when asked.
+Use sandbox "workspace-write" (default) for sandboxed edits in cwd with network access. Codex auto-review judges escalation requests. If unavailable, escalation is disabled and network stays on.
+Use "read-only" for questions and reviews without network access or approvals. Use "danger-full-access" (no sandbox) only when explicitly asked.
 The user can watch or join a thread live with: codex resume <thread_id>.
 Treat Codex's answer as another agent's report: verify before relaying it as fact.
 If a run fails as unauthorized, ask the user to run: codex login, then: codex app-server daemon restart.${stall}${offered}`

@@ -36,8 +36,12 @@ With CODEX_AGENT_TEST_WITHHOLD_TURNS=K, only the run's first K turns are affecte
 """
 import argparse, base64, json, os, socket, struct, subprocess, sys, threading, queue, time
 
-SANDBOX = {"read-only": "read-only", "workspace-write": "workspace-write",
-           "danger-full-access": "danger-full-access"}
+SANDBOX = {
+    "read-only": {"approvalPolicy": "never"},
+    "workspace-write": {"approvalPolicy": "on-request", "approvalsReviewer": "auto_review",
+                        "config": {"sandbox_workspace_write": {"network_access": True}}},
+    "danger-full-access": {"approvalPolicy": "never"},
+}
 RECOVERY_PROMPT = ("You appeared stalled (no output for a long time), so your last turn was "
                    "interrupted. Continue the task from where you were.")
 GRACE = 30             # seconds an interrupted turn gets to end
@@ -222,11 +226,25 @@ class Client:
 
     def handle(self, msg, on_event):
         if "id" in msg and "method" in msg:  # server -> client request (approval etc.)
-            m = msg["method"]
-            log(f"[codex asks: {m}] declining (run with a broader --sandbox if needed)")
-            result = {"decision": "decline"}
-            if "requestUserInput" in m or "elicitation" in m.lower():
-                result = {"action": "decline"}
+            m, p = msg["method"], msg.get("params") or {}
+            if m in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
+                result = {"decision": "decline"}
+            elif m == "item/permissions/requestApproval":
+                result = {"permissions": {}, "scope": "turn"}
+            elif m == "item/tool/requestUserInput":
+                result = {"answers": {}}
+            elif m == "mcpServer/elicitation/request":
+                result = {"action": "decline", "content": None, "_meta": None}
+            elif m in ("execCommandApproval", "applyPatchApproval"):
+                result = {"decision": {"denied": {"rejection": "No manual approvals in background runs"}}}
+            else:
+                reason = f"Unsupported server request {m}"
+                progress(reason)
+                self._send({"id": msg["id"], "error": {"code": -32601, "message": reason}})
+                return
+            detail = p.get("command") or p.get("reason") or p.get("message") or "no manual input in background runs"
+            detail = " ".join(map(str, detail)) if isinstance(detail, list) else str(detail)
+            progress(f"declined {m} · {detail[:180]}")
             self._send({"id": msg["id"], "result": result})
         elif "id" in msg:
             entry = self.callbacks.pop(msg["id"], None)
@@ -254,6 +272,39 @@ def log(s):
 def emit(event, /, **kw):
     if EVENTS:
         print(json.dumps({"type": event, **kw}), file=sys.stderr, flush=True)
+
+
+def progress(text):
+    log(f"  > {text}")
+    emit("commentary", text=text[:300])
+
+
+def start_thread(c, cwd, sandbox, model):
+    params = {"cwd": os.path.abspath(cwd), "sandbox": sandbox, **SANDBOX[sandbox],
+              # No nesting. Codex 0.174 has no working switch for its spawn_agent
+              # tools (multi_agent / agents.max_depth didn't remove or block them),
+              # so this is an instruction, not enforcement.
+              "developerInstructions": (
+                  "You are running as a subagent of another agent. Do not spawn, fork or "
+                  "delegate to sub-agents (spawn_agent, followup_task or similar): do all "
+                  "work yourself in this thread.")}
+    if model:
+        params["model"] = model
+    if params.get("approvalsReviewer") != "auto_review":
+        return c.request("thread/start", params)
+    try:
+        res = c.request("thread/start", params)
+    except SystemExit as e:
+        reason = str(e)
+        key = reason.lower().replace("_", "").replace("-", "").replace(" ", "")
+        if "approvalsreviewer" not in key and "autoreview" not in key:
+            raise
+    else:
+        if res.get("approvalsReviewer") in ("auto_review", "guardian_subagent"):  # legacy alias
+            return res
+        reason = f"server returned approvalsReviewer={res.get('approvalsReviewer')}"
+    progress(f"Codex auto-review unavailable · escalation disabled · retrying with network on ({reason})")
+    return c.request("thread/start", {**params, "approvalsReviewer": "user", "approvalPolicy": "never"})
 
 
 def final_answer(turn):
@@ -323,6 +374,7 @@ class Run:
         self.stalls = stalls
         self.final = ""
         self.failure = ""
+        self.review_denial = ""
         self.status = None
         self.error = ""
         self.done = False
@@ -345,6 +397,7 @@ class Run:
         if turn_id == self.turn_id:
             return
         self.turn_id = turn_id
+        self.review_denial = ""
         self.last_event = time.monotonic()
         emit("turn", id=turn_id, stalls=self.stalls)
         if turn_id in self.early:
@@ -437,7 +490,12 @@ class Run:
         if not self.final:
             self.final = final_answer(turn)
         ok = status == "completed"
-        if self.phase == "recovering":
+        if self.phase == "stopping" or self.stop_pending:
+            self.finish("completed" if ok else "interrupted", "" if ok else "stopped on request")
+        elif status == "interrupted" and self.review_denial and self.phase == "running":
+            # Interrupted after an auto-review denial, and not by our own stall interrupt.
+            self.finish("failed", self.review_denial)
+        elif self.phase == "recovering":
             if ok:
                 self.finish("completed")
             else:
@@ -445,8 +503,6 @@ class Run:
         elif self.phase == "stalling":
             self.finish("completed" if ok else "stalled",
                         "" if ok else f"stalled twice: no event from Codex for {int(self.stall_after)}s")
-        elif self.phase == "stopping" or self.stop_pending:
-            self.finish("completed" if ok else "interrupted", "" if ok else "stopped on request")
         else:
             status = status if status in ("completed", "interrupted", "failed") else "failed"
             self.finish(status, turn_error(turn) or self.failure if status == "failed" else "")
@@ -535,15 +591,27 @@ class Run:
         if turn != self.turn_id and (turn or not self.turn_id):
             return
         self.last_event = time.monotonic()
-        if m == "item/completed":
+        if m in ("item/autoApprovalReview/started", "item/autoApprovalReview/completed"):
+            review, action = p.get("review") or {}, p.get("action") or {}
+            status = "started" if m.endswith("/started") else review.get("status", "completed")
+            label = (action.get("command") or action.get("program") or action.get("target")
+                     or action.get("toolName") or action.get("reason") or action.get("type") or "request")
+            text = f"auto-review {status} · {label[:140]}"
+            if review.get("rationale"):
+                text += f" ({review['rationale'][:130]})"
+            progress(text)
+            if status == "denied":
+                self.review_denial = text
+        elif m == "guardianWarning":
+            progress(f"guardian warning · {p.get('message')}")
+        elif m == "item/completed":
             it = p.get("item", {})
             t = it.get("type")
             if t == "agentMessage":
                 text = it.get("text", "")
                 if it.get("phase") == "commentary":
                     # A progress note ("I'll read the config first."), not the answer.
-                    log(f"  > {text}")
-                    emit("commentary", text=text[:300])
+                    progress(text)
                 else:
                     self.final = text
                     emit("message", text=text[:200])
@@ -800,18 +868,7 @@ def main():
     turn_model = None
     adopt = recovering = None
     if a.cmd == "start":
-        params = {"cwd": os.path.abspath(a.cwd), "sandbox": SANDBOX[a.sandbox],
-                  "approvalPolicy": "never",
-                  # No nesting. Codex 0.174 has no working switch for its spawn_agent
-                  # tools (multi_agent / agents.max_depth didn't remove or block them),
-                  # so this is an instruction, not enforcement.
-                  "developerInstructions": (
-                      "You are running as a subagent of another agent. Do not spawn, fork or "
-                      "delegate to sub-agents (spawn_agent, followup_task or similar): do all "
-                      "work yourself in this thread.")}
-        if a.model:
-            params["model"] = a.model
-        res = c.request("thread/start", params)
+        res = start_thread(c, a.cwd, a.sandbox, a.model)
         tid = res["thread"]["id"]
         if a.name:
             c.request("thread/name/set", {"threadId": tid, "name": a.name})

@@ -20,7 +20,13 @@ The row shows the model, Codex's latest progress note, the elapsed time and the 
 - **Reports from Codex itself.** `result: "<thread_id>"` answers in this order: a run on that thread still going says so; the report the plugin saved is used unless Codex has a newer turn on the thread (a follow-up made elsewhere); otherwise the final answer of the thread's last turn is read from Codex. So it works after reloads and compaction, and for older threads too.
 - **Watching or joining a run.** Every run is a normal Codex thread, so you can open it from a terminal with `codex resume <thread_id>`.
 
-Codex runs with approvals off (`approvalPolicy: never`): what it can do is set by the sandbox mode alone, and it is told not to start subagents of its own.
+The `sandbox` setting controls what a new run can do.
+
+- **`workspace-write` (default)** allows sandboxed edits in `cwd` and enables network access. Codex auto-review approves or denies requests to go beyond the sandbox. If auto-review is unavailable at startup, the bridge logs a warning and keeps network access on with escalation disabled.
+- **`read-only`** allows inspection without edits, network access or approvals.
+- **`danger-full-access`** runs without a sandbox or approval prompts. Use it only when explicitly requested.
+
+The bridge declines any requests for manual approval or input and tells Codex not to start subagents of its own.
 
 ## Requirements
 
